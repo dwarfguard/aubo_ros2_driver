@@ -1,6 +1,7 @@
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, RegisterEventHandler
 from launch.conditions import IfCondition
+from launch.event_handlers import OnProcessExit
 from launch.substitutions import (
     Command,
     FindExecutable,
@@ -197,7 +198,20 @@ def generate_launch_description():
     initial_joint_controller_spawner = Node(
         package="controller_manager",
         executable="spawner",
-        arguments=[initial_joint_controller, "-c", "/controller_manager"],
+        arguments=[
+            initial_joint_controller,
+            "-c",
+            "/controller_manager",
+            "--service-call-timeout",
+            "10.0",
+        ],
+    )
+
+    delay_initial_joint_controller_spawner = RegisterEventHandler(
+        event_handler=OnProcessExit(
+            target_action=joint_state_broadcaster_spawner,
+            on_exit=[initial_joint_controller_spawner],
+        ),
     )
 
     nodes_to_start = [
@@ -205,7 +219,7 @@ def generate_launch_description():
         robot_state_publisher_node,
         rviz_node,
         joint_state_broadcaster_spawner,
-        initial_joint_controller_spawner,
+        delay_initial_joint_controller_spawner,
     ]
 
     return LaunchDescription(declared_arguments + nodes_to_start)
