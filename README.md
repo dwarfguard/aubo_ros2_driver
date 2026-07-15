@@ -21,8 +21,8 @@ ros2 launch aubo_description aubo_viewer.launch.py
 推荐方法：
 
 ```bash
-cd /root/Desktop/aubo_ros2_ws
-python3 src/aubo_description/scripts/calibrate_urdf_dh.py \
+cd ~/robross_aubo_ws
+python3 src/aubo_ros2_driver/aubo_description/scripts/calibrate_urdf_dh.py \
   --robot-model aubo_i5 \
   --robot-ip 192.168.127.128
 colcon build --packages-select aubo_description
