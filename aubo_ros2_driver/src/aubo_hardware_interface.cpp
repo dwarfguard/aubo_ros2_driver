@@ -50,8 +50,6 @@ bool AuboHardwareInterface::OnActive()
     // 配置输出
     configSubscribe(rtde_client_);
 
-    startServoMode();
-
     return true;
 }
 
@@ -156,6 +154,60 @@ AuboHardwareInterface::export_command_interfaces()
     return command_interfaces;
 }
 
+hardware_interface::return_type
+AuboHardwareInterface::perform_command_mode_switch(
+    const std::vector<std::string> &start_interfaces,
+    const std::vector<std::string> &stop_interfaces)
+{
+    const auto contains_position_interface = [this](
+        const std::vector<std::string> &interfaces) {
+        return std::any_of(
+            info_.joints.begin(), info_.joints.end(),
+            [&interfaces](const hardware_interface::ComponentInfo &joint) {
+                const std::string interface_name =
+                    joint.name + "/" + hardware_interface::HW_IF_POSITION;
+                return std::find(interfaces.begin(), interfaces.end(),
+                                 interface_name) != interfaces.end();
+            });
+    };
+
+    const bool starts_position = contains_position_interface(start_interfaces);
+    const bool stops_position = contains_position_interface(stop_interfaces);
+
+    if (stops_position && !starts_position) {
+        position_command_active_ = false;
+        if (stopServoMode() != 0) {
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "Failed to release Aubo servo mode");
+            return hardware_interface::return_type::ERROR;
+        }
+        RCLCPP_INFO(rclcpp::get_logger("AuboHardwareInterface"),
+                    "Position controller released servo mode; state feedback remains active");
+    }
+
+    if (starts_position) {
+        auto robot = rpc_client_->getRobotInterface(robot_name_);
+        if (robot->getRobotManage()->isFreedriveEnabled()) {
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "Disable freedrive before activating a position controller");
+            return hardware_interface::return_type::ERROR;
+        }
+
+        // Resume from the measured pose instead of the last pre-teach command.
+        aubo_position_commands_ = actual_q_copy_;
+        if (startServoMode() != 0) {
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "Failed to acquire Aubo servo mode");
+            return hardware_interface::return_type::ERROR;
+        }
+        position_command_active_ = true;
+        RCLCPP_INFO(rclcpp::get_logger("AuboHardwareInterface"),
+                    "Position controller acquired servo mode at the measured joint pose");
+    }
+
+    return hardware_interface::return_type::OK;
+}
+
 hardware_interface::return_type AuboHardwareInterface::read(
     const rclcpp::Time &time, const rclcpp::Duration &period)
 {
@@ -171,6 +223,10 @@ hardware_interface::return_type AuboHardwareInterface::read(
 hardware_interface::return_type AuboHardwareInterface::write(
     const rclcpp::Time &time, const rclcpp::Duration &period)
 {
+    if (!position_command_active_) {
+        return hardware_interface::return_type::OK;
+    }
+
     if (robot_mode_ == RobotModeType::Running && (safety_mode_ == 
         SafetyModeType::Normal || safety_mode_ == SafetyModeType::ReducedMode)) {
         try {

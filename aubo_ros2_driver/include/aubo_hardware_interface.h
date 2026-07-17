@@ -54,6 +54,10 @@ public:
     std::vector<hardware_interface::CommandInterface>
     export_command_interfaces() final;
 
+    hardware_interface::return_type perform_command_mode_switch(
+        const std::vector<std::string> &start_interfaces,
+        const std::vector<std::string> &stop_interfaces) final;
+
     hardware_interface::return_type read(const rclcpp::Time &time,
                                          const rclcpp::Duration &period) final;
     hardware_interface::return_type write(const rclcpp::Time &time,
@@ -88,6 +92,7 @@ private:
     double speed_scaling_combined_;
     bool controllers_initialized_;
     bool servo_mode_start_{ false };
+    bool position_command_active_{ false };
     bool initialized_;
 
     std::atomic<bool> robot_program_running_;
