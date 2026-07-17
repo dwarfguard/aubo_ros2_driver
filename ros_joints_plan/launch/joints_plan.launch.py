@@ -1,9 +1,6 @@
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch_ros.actions import Node
-from launch.actions import DeclareLaunchArgument
-from launch.actions import OpaqueFunction
-from moveit_configs_utils import MoveItConfigsBuilder
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import (
     Command,
     FindExecutable,
@@ -15,6 +12,7 @@ from launch_ros.substitutions import FindPackageShare
 import os
 import yaml
 
+
 def load_yaml(package_name, file_path):
     package_path = get_package_share_directory(package_name)
     absolute_file_path = os.path.join(package_path, file_path)
@@ -22,9 +20,10 @@ def load_yaml(package_name, file_path):
     try:
         with open(absolute_file_path, "r") as file:
             return yaml.safe_load(file)
-    except EnvironmentError:  # parent of IOError, OSError *and* WindowsError where available
+    except EnvironmentError:
         return None
-        
+
+
 def launch_setup(context, *args, **kwargs):
     moveit_config_package = LaunchConfiguration("moveit_config_package")
     moveit_config_file = LaunchConfiguration("moveit_config_file")
@@ -41,7 +40,7 @@ def launch_setup(context, *args, **kwargs):
             ),
             " ",
             "aubo_type:=",
-             aubo_type,
+            aubo_type,
             " ",
         ]
     )
@@ -72,7 +71,14 @@ def launch_setup(context, *args, **kwargs):
     ompl_planning_pipeline_config = {
         "move_group": {
             "planning_plugin": "ompl_interface/OMPLPlanner",
-            "request_adapters": """default_planner_request_adapters/AddTimeOptimalParameterization default_planner_request_adapters/ResolveConstraintFrames default_planner_request_adapters/FixWorkspaceBounds default_planner_request_adapters/FixStartStateBounds default_planner_request_adapters/FixStartStateCollision default_planner_request_adapters/FixStartStatePathConstraints""",
+            "request_adapters": (
+                "default_planner_request_adapters/AddTimeOptimalParameterization "
+                "default_planner_request_adapters/ResolveConstraintFrames "
+                "default_planner_request_adapters/FixWorkspaceBounds "
+                "default_planner_request_adapters/FixStartStateBounds "
+                "default_planner_request_adapters/FixStartStateCollision "
+                "default_planner_request_adapters/FixStartStatePathConstraints"
+            ),
             "start_state_max_bounds_error": 0.1,
             "sample_duration": 0.005,
         }
@@ -88,7 +94,9 @@ def launch_setup(context, *args, **kwargs):
     )
     moveit_controllers = {
         "moveit_simple_controller_manager": moveit_simple_controllers_yaml,
-        "moveit_controller_manager": "moveit_simple_controller_manager/MoveItSimpleControllerManager",
+        "moveit_controller_manager": (
+            "moveit_simple_controller_manager/MoveItSimpleControllerManager"
+        ),
     }
 
     trajectory_execution = {
@@ -140,27 +148,20 @@ def launch_setup(context, *args, **kwargs):
             kinematics_yaml,
         ],
     )
-    static_tf_node = Node(
-        package="tf2_ros",
-        executable="static_transform_publisher",
-        name="static_transform_publisher",
-        output="log",
-        arguments=["0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "world", "base_link"],
-    )
-
-    # Publish TF
-    robot_state_pub_node = Node(
-        package="robot_state_publisher",
-        executable="robot_state_publisher",
-        name="robot_state_publisher",
-        output="both",
-        parameters=[robot_description],
-    )
-    nodes_to_start = [move_group_demo, move_group_node,static_tf_node]
+    nodes_to_start = [move_group_demo, move_group_node]
     return nodes_to_start
+
+
 def generate_launch_description():
     declared_arguments = []
-    
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "aubo_type",
+            default_value="aubo_i5",
+            description="Robot model, for example aubo_i5 or aubo_i5_calibrated.",
+        )
+    )
     declared_arguments.append(
         DeclareLaunchArgument(
             "robot_xacro_file",
@@ -193,9 +194,6 @@ def generate_launch_description():
             choices=["aubo_moveit_config"],
         )
     )
-    # MoveGroupInterface demo executable
-    
-
     return LaunchDescription(
         declared_arguments + [OpaqueFunction(function=launch_setup)]
     )

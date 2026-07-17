@@ -9,9 +9,6 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(moveit_ros_planning_interface REQUIRED)
 find_package(rclcpp REQUIRED)
-find_package(tf2_ros REQUIRED)
-find_package(tf2 REQUIRED)
-find_package(geometry_msgs REQUIRED)
 add_executable(joints_plan src/joints_planning.cpp)
 target_include_directories(joints_plan PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -19,8 +16,8 @@ target_include_directories(joints_plan PUBLIC
 target_compile_features(joints_plan PUBLIC c_std_99 cxx_std_17)  # Require C99 and C++17
 ament_target_dependencies(
   joints_plan
-  "moveit_ros_planning_interface"
-  "rclcpp"
+  moveit_ros_planning_interface
+  rclcpp
 )
 
 install(TARGETS joints_plan
@@ -40,5 +37,5 @@ endif()
 
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME}
   PATTERN "setup_assistant.launch" EXCLUDE)
-  
+
 ament_package()

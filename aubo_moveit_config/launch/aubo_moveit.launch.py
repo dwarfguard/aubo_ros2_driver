@@ -158,15 +158,6 @@ def launch_setup(context, *args, **kwargs):
         ],
     )
 
-    # Static TF
-    static_tf_node = Node(
-        package="tf2_ros",
-        executable="static_transform_publisher",
-        name="static_transform_publisher",
-        output="log",
-        arguments=["0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "world", "base_link"],
-    )
-
     # Publish TF
     robot_state_pub_node = Node(
         package="robot_state_publisher",
@@ -175,20 +166,21 @@ def launch_setup(context, *args, **kwargs):
         output="both",
         parameters=[robot_description],
     )
-    joint_state_publisher_node = Node(
-        package='joint_state_publisher_gui',
-        executable='joint_state_publisher_gui',
-        name='joint_state_publisher_gui',
-        parameters=[robot_description]
-        )
-
-    nodes_to_start = [move_group_node, rviz_node, static_tf_node, robot_state_pub_node]
+    nodes_to_start = [move_group_node, rviz_node, robot_state_pub_node]
     return nodes_to_start
 
 
 def generate_launch_description():
 
     declared_arguments = []
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "aubo_type",
+            default_value="aubo_i5",
+            description="Robot model, for example aubo_i5 or aubo_i5_calibrated.",
+        )
+    )
 
     # TODO(andyz): add other options
     declared_arguments.append(

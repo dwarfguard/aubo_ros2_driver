@@ -8,7 +8,7 @@
 ros2 launch aubo_description aubo_viewer.launch.py
 ```
 
-## 驱动真实机械臂前建议优先完成 URDF 校准
+## 驱动真实机械臂前必须完成 URDF 校准
 
 建议先根据机器人当前控制器返回的校准补偿生成校准版 URDF，再进行实机驱动、MoveIt 规划和轨迹验证。
 
@@ -21,36 +21,45 @@ ros2 launch aubo_description aubo_viewer.launch.py
 推荐方法：
 
 ```bash
-cd /root/Desktop/aubo_ros2_ws
-python3 src/aubo_description/scripts/calibrate_urdf_dh.py \
+cd ~/robross_aubo_ws
+python3 -m pip install --user pyaubo-sdk==0.24.1
+python3 -c "import numpy, pyaubo_sdk"
+python3 src/aubo_ros2_driver/aubo_description/scripts/calibrate_urdf_dh.py \
   --robot-model aubo_i5 \
   --robot-ip 192.168.127.128
 colcon build --packages-select aubo_description
+source install/setup.bash
+test -f install/aubo_description/share/aubo_description/urdf/aubo_i5_calibrated.urdf.xacro
+export AUBO_TYPE=aubo_i5_calibrated
 ```
 
 说明：
 
-- 生成结果默认写入 `src/aubo_description/urdf/<robot_model>_calibrated.urdf`。
+- 生成结果默认写入 `src/aubo_ros2_driver/aubo_description/urdf/<robot_model>_calibrated.urdf`。
 - `--robot-ip` 需要显式传入。
-- 运行前请确认当前 Python 环境可以导入 `numpy` 和 `pyaubo_sdk`。
+- 运行前必须确认当前 Python 环境可以导入 `numpy` 和 `pyaubo_sdk`。
 - 生成后需要单独重新编译 `aubo_description` 包。
+- 校准后，驱动、MoveIt 和应用程序必须使用完全相同的
+  `aubo_type:=aubo_i5_calibrated`。继续使用 `aubo_i5` 会加载未校准模型。
 
 ## 驱动真实机械臂 aubo_i5（修改机器人对应 `robot_ip`、`aubo_type`）
 
 ```bash
 source install/setup.bash
-ros2 launch aubo_ros2_driver aubo_control.launch.py aubo_type:=aubo_i5 robot_ip:=192.168.127.128 \
+export AUBO_TYPE=aubo_i5_calibrated
+ros2 launch aubo_ros2_driver aubo_control.launch.py aubo_type:=$AUBO_TYPE robot_ip:=192.168.127.128 \
   use_fake_hardware:=false
-ros2 launch aubo_moveit_config aubo_moveit.launch.py aubo_type:=aubo_i5
+ros2 launch aubo_moveit_config aubo_moveit.launch.py aubo_type:=$AUBO_TYPE
 ```
 
 ## 驱动真实机械臂 aubo_i5 单点轨迹执行 demo（修改机器人对应 `robot_ip`、`aubo_type`）
 
 ```bash
 source install/setup.bash
-ros2 launch aubo_ros2_driver aubo_control.launch.py aubo_type:=aubo_i5 robot_ip:=192.168.127.128 \
+export AUBO_TYPE=aubo_i5_calibrated
+ros2 launch aubo_ros2_driver aubo_control.launch.py aubo_type:=$AUBO_TYPE robot_ip:=192.168.127.128 \
   use_fake_hardware:=false
-ros2 launch ros_joints_plan joints_plan.launch.py aubo_type:=aubo_i5
+ros2 launch ros_joints_plan joints_plan.launch.py aubo_type:=$AUBO_TYPE
 ```
 
 ## 服务节点驱动真实机械臂（修改机器人对应 `robot_ip`）

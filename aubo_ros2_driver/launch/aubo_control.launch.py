@@ -61,15 +61,6 @@ def generate_launch_description():
     )
     declared_arguments.append(
         DeclareLaunchArgument(
-            "prefix",
-            default_value='""',
-            description="Prefix of the joint names, useful for \
-        multi-robot setup. If changed then also joint names in the controllers' configuration \
-        have to be updated.",
-        )
-    )
-    declared_arguments.append(
-        DeclareLaunchArgument(
             "use_fake_hardware",
             default_value="false",
             description="Start robot with fake hardware mirroring command to its states.",
@@ -80,14 +71,6 @@ def generate_launch_description():
             "robot_ip",
             default_value="None",
             description="IP of robot computer. \
-            Used only if 'use_fake_hardware' parameter is false.",
-        )
-    )
-    declared_arguments.append(
-        DeclareLaunchArgument(
-            "aubo_port",
-            default_value="80",
-            description="Port at which RWS can be found. \
             Used only if 'use_fake_hardware' parameter is false.",
         )
     )
@@ -118,7 +101,6 @@ def generate_launch_description():
     description_package = LaunchConfiguration("description_package")
     moveit_config_package = LaunchConfiguration("moveit_config_package")
     description_file = LaunchConfiguration("description_file")
-    prefix = LaunchConfiguration("prefix")
     use_fake_hardware = LaunchConfiguration("use_fake_hardware")
     fake_sensor_commands = LaunchConfiguration("fake_sensor_commands")
     robot_ip = LaunchConfiguration("robot_ip")
@@ -133,9 +115,6 @@ def generate_launch_description():
             PathJoinSubstitution(
                 [FindPackageShare(description_package), "urdf/xacro/inc/", description_file]
             ),
-            " ",
-            "prefix:=",
-            prefix,
             " ",
             "use_fake_hardware:=",
             use_fake_hardware,
@@ -159,7 +138,7 @@ def generate_launch_description():
     )
 
     rviz_config_file = PathJoinSubstitution(
-        [FindPackageShare(moveit_config_package), "rviz", "moveit.rviz"]
+        [FindPackageShare(moveit_config_package), "config", "moveit.rviz"]
     )
 
     
