@@ -215,7 +215,7 @@ Visualization Manager:
   Global Options:
     Background Color: 48; 48; 48
     Default Light: true
-    Fixed Frame: world
+    Fixed Frame: base_link
     Frame Rate: 30
   Name: root
   Tools:
@@ -244,7 +244,7 @@ Visualization Manager:
       Name: Current View
       Near Clip Distance: 0.009999999776482582
       Pitch: 0.1397969126701355
-      Target Frame: world
+      Target Frame: base_link
       Yaw: 2.201765537261963
     Saved: ~
 Window Geometry:
