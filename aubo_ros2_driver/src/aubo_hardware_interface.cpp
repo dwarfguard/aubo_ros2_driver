@@ -74,14 +74,39 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_init(
     auto servoj_time_it = info_.hardware_parameters.find("servoj_time");
     if (servoj_time_it != info_.hardware_parameters.end() &&
         !servoj_time_it->second.empty()) {
+        const std::string &raw = servoj_time_it->second;
+        std::size_t consumed = 0;
+        double parsed = 0.0;
         try {
-            servoj_time_ = std::stod(servoj_time_it->second);
+            parsed = std::stod(raw, &consumed);
         } catch (const std::exception &e) {
             RCLCPP_FATAL(rclcpp::get_logger("AuboHardwareInterface"),
                          "Invalid servoj_time hardware parameter '%s': %s",
-                         servoj_time_it->second.c_str(), e.what());
+                         raw.c_str(), e.what());
             return hardware_interface::CallbackReturn::ERROR;
         }
+        // Require the whole string to be consumed.  std::stod stops at the
+        // first non-numeric character, so "0.005junk" would otherwise be
+        // silently accepted as 0.005.  Only trailing whitespace is tolerated.
+        if (raw.find_first_not_of(" \t\r\n", consumed) != std::string::npos) {
+            RCLCPP_FATAL(
+                rclcpp::get_logger("AuboHardwareInterface"),
+                "servoj_time hardware parameter '%s' has trailing characters "
+                "after the number",
+                raw.c_str());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        // Reject non-finite values.  "nan"/"inf" parse cleanly and would slip
+        // through the range comparison below (NaN compares false to both
+        // bounds), then reach std::lround and the Aubo SDK.
+        if (!std::isfinite(parsed)) {
+            RCLCPP_FATAL(
+                rclcpp::get_logger("AuboHardwareInterface"),
+                "servoj_time hardware parameter '%s' is not a finite number",
+                raw.c_str());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        servoj_time_ = parsed;
     } else {
         RCLCPP_INFO(
             rclcpp::get_logger("AuboHardwareInterface"),
