@@ -145,5 +145,13 @@ ament_python_install_package(${PROJECT_NAME})
 #  DESTINATION share/${PROJECT_NAME}
 #)
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  # ServoTimingStats is header-only and free of ROS/SDK deps, so this test
+  # links nothing but gtest.
+  ament_add_gtest(test_servo_timing_stats test/test_servo_timing_stats.cpp)
+  target_include_directories(test_servo_timing_stats PRIVATE include)
+endif()
+
 ament_package()
 

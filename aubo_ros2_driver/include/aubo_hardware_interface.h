@@ -17,11 +17,15 @@
 #include "hardware_interface/visibility_control.h"
 
 // ROS
+#include "rclcpp/rclcpp.hpp"
 #include "rclcpp/macros.hpp"
 #include "rclcpp_lifecycle/node_interfaces/lifecycle_node_interface.hpp"
 #include "rclcpp_lifecycle/state.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
+
+// ServoJ timing diagnostics (Phase 2A instrumentation)
+#include "servo_timing_stats.h"
 
 #include <aubo_dashboard_msgs/msg/robot_mode.h>
 
@@ -75,7 +79,7 @@ public:
 
     int stopServoMode();
 
-    int Servoj(const std::array<double, 6> joint_position_command);
+    ServojCallResult Servoj(const std::array<double, 6> joint_position_command);
 
     void configSubscribe(RtdeClientPtr cli);
 
@@ -126,6 +130,34 @@ private:
     RobotModeType robot_mode_ = RobotModeType::NoController;
     SafetyModeType safety_mode_ = SafetyModeType::Normal;
     RuntimeState runtime_state_ = RuntimeState::Stopped;
+
+    // --- ServoJ timing (Phase 2A) --------------------------------------------
+    // ServoJ interpolation time `t`, parsed from the `servoj_time` hardware
+    // parameter in on_init().  Passed to servoJoint() and used as the reference
+    // for the timing-mismatch guard.  Default matches the 200 Hz control loop.
+    double servoj_time_{ 0.005 };
+
+    // Fixed ServoJ parameters.  Named constexpr so they are reviewable but NOT
+    // tuned this phase (remediation plan section 4 forbids touching lookahead /
+    // gain before timing is matched and measured).
+    static constexpr double kServojAcc = 0.2;       // rad/s^2
+    static constexpr double kServojVel = 0.2;       // rad/s
+    static constexpr double kServojLookahead = 0.1; // s
+    static constexpr int kServojGain = 200;
+
+    // Timing/return-code accumulator; reported ~every report_window_cycles_.
+    ServoTimingStats timing_stats_{ 2048 };
+    std::size_t report_window_cycles_{ 400 }; // ~2 s at servoj_time_ = 5 ms
+
+    // Timing-mismatch guard state.
+    int mismatch_streak_{ 0 };
+    bool timing_fault_latched_{ false };
+
+    // Lightweight node used solely so diagnostics reach /rosout (it is never
+    // spun; log calls publish synchronously).  steady_clock_ backs the
+    // throttled log macros.
+    rclcpp::Node::SharedPtr diag_node_;
+    rclcpp::Clock steady_clock_{ RCL_STEADY_TIME };
 };
 } // namespace aubo_driver
 

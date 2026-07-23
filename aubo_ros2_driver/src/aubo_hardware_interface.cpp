@@ -3,6 +3,8 @@
 #include "rclcpp/rclcpp.hpp"
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
 #include <ctime>
+#include <chrono>
+#include <cmath>
 namespace aubo_driver {
 
 AuboHardwareInterface::~AuboHardwareInterface()
@@ -64,6 +66,39 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_init(
     info_ = system_info;
     initialized_ = false;
 
+    // ServoJ interpolation time `t`.  Parsed here so an obviously wrong value
+    // is rejected before any streaming begins (remediation plan Phase 2:
+    // "reject an obvious configuration mismatch rather than silently using
+    // 0.01 s with a 5 ms target loop").
+    servoj_time_ = 0.005; // default matches the 200 Hz control loop
+    auto servoj_time_it = info_.hardware_parameters.find("servoj_time");
+    if (servoj_time_it != info_.hardware_parameters.end() &&
+        !servoj_time_it->second.empty()) {
+        try {
+            servoj_time_ = std::stod(servoj_time_it->second);
+        } catch (const std::exception &e) {
+            RCLCPP_FATAL(rclcpp::get_logger("AuboHardwareInterface"),
+                         "Invalid servoj_time hardware parameter '%s': %s",
+                         servoj_time_it->second.c_str(), e.what());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+    } else {
+        RCLCPP_INFO(
+            rclcpp::get_logger("AuboHardwareInterface"),
+            "servoj_time hardware parameter not set; defaulting to %.4f s",
+            servoj_time_);
+    }
+    if (servoj_time_ < 0.002 || servoj_time_ > 0.02) {
+        RCLCPP_FATAL(
+            rclcpp::get_logger("AuboHardwareInterface"),
+            "servoj_time %.4f s is outside the allowed range [0.002, 0.02] s",
+            servoj_time_);
+        return hardware_interface::CallbackReturn::ERROR;
+    }
+    timing_stats_.setNominalPeriod(servoj_time_);
+    report_window_cycles_ =
+        static_cast<std::size_t>(std::lround(2.0 / servoj_time_));
+
     for (const hardware_interface::ComponentInfo &joint : info_.joints) {
         // RRBotSystemPositionOnly has exactly one state and command interface
         // on each joint
@@ -110,6 +145,23 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_activate(
 {
     RCLCPP_INFO(rclcpp::get_logger("AuboHardwareInterface"),
                 "Starting ...please wait...");
+
+    // Create the diagnostics node once so ServoJ timing reports reach /rosout.
+    // It is never added to an executor; log calls publish synchronously, which
+    // is all rosout needs.  (The rclcpp context is already initialised by the
+    // aubo_ros2_control_node process.)
+    if (!diag_node_) {
+        rclcpp::NodeOptions opts;
+        opts.start_parameter_services(false);
+        opts.start_parameter_event_publisher(false);
+        diag_node_ = std::make_shared<rclcpp::Node>("aubo_servoj_diag", opts);
+    }
+    RCLCPP_INFO(
+        diag_node_->get_logger(),
+        "servoj_config t=%.4f a=%.3f v=%.3f lookahead=%.3f gain=%d window=%zu",
+        servoj_time_, kServojAcc, kServojVel, kServojLookahead, kServojGain,
+        report_window_cycles_);
+
     OnActive();
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     readActualQ();
@@ -227,11 +279,80 @@ hardware_interface::return_type AuboHardwareInterface::write(
         return hardware_interface::return_type::OK;
     }
 
-    if (robot_mode_ == RobotModeType::Running && (safety_mode_ == 
+    if (timing_fault_latched_) {
+        RCLCPP_ERROR_THROTTLE(
+            diag_node_ ? diag_node_->get_logger()
+                       : rclcpp::get_logger("AuboHardwareInterface"),
+            steady_clock_, 1000,
+            "ServoJ timing fault latched; refusing to stream. Fix "
+            "update_rate/servoj_time and restart the driver.");
+        return hardware_interface::return_type::ERROR;
+    }
+
+    if (robot_mode_ == RobotModeType::Running && (safety_mode_ ==
         SafetyModeType::Normal || safety_mode_ == SafetyModeType::ReducedMode)) {
+        ServojCallResult res;
+        bool ok = true;
         try {
-            Servoj(aubo_position_commands_);
+            res = Servoj(aubo_position_commands_);
         } catch (const std::exception &e) {
+            ok = false;
+            timing_stats_.recordException(period.seconds());
+            if (diag_node_) {
+                RCLCPP_ERROR_THROTTLE(diag_node_->get_logger(), steady_clock_,
+                                      1000, "servoj exception: %s", e.what());
+            }
+        }
+
+        if (ok) {
+            timing_stats_.recordCycle(period.seconds(), res);
+            if (res.return_code != 0 && diag_node_) {
+                RCLCPP_WARN_THROTTLE(diag_node_->get_logger(), steady_clock_,
+                                     1000, "servoj_rc code=%d retries=%d",
+                                     res.return_code, res.queue_full_retries);
+            }
+        }
+
+        // Timing-mismatch guard (two tiers).  Compare the recent measured
+        // control period against the configured ServoJ `t`.  A wrong `t`
+        // corrupts tracking, so a large, sustained mismatch latches a fault and
+        // stops streaming; a mild mismatch only warns.  Bands are deliberately
+        // wide so the currently observed ~6.4 ms/5 ms (ratio 1.28) instruments
+        // rather than trips, while a genuine profile mismatch (e.g. 8 ms loop
+        // with t=5 ms) is rejected.
+        if (timing_stats_.cycleCount() >= 64) {
+            const double mean_period = timing_stats_.rollingMeanPeriod(64);
+            const double ratio = mean_period / servoj_time_;
+            if (ratio < 0.70 || ratio > 1.45) {
+                ++mismatch_streak_;
+            } else {
+                mismatch_streak_ = 0;
+            }
+            if ((ratio < 0.75 || ratio > 1.25) && diag_node_) {
+                // Mild mismatch: informative only, motion continues.
+                RCLCPP_WARN_THROTTLE(
+                    diag_node_->get_logger(), steady_clock_, 2000,
+                    "servoj_mismatch ratio=%.3f measured_ms=%.2f t_ms=%.2f",
+                    ratio, mean_period * 1000.0, servoj_time_ * 1000.0);
+            }
+            if (mismatch_streak_ > static_cast<int>(report_window_cycles_)) {
+                timing_fault_latched_ = true;
+                RCLCPP_ERROR(
+                    diag_node_ ? diag_node_->get_logger()
+                               : rclcpp::get_logger("AuboHardwareInterface"),
+                    "ServoJ timing mismatch: measured %.2f ms vs t=%.2f ms "
+                    "sustained; latching fault and stopping stream.",
+                    mean_period * 1000.0, servoj_time_ * 1000.0);
+                return hardware_interface::return_type::ERROR;
+            }
+        }
+
+        // Throttled report (self-gating on cycle count, resets on emit).
+        if (diag_node_ &&
+            timing_stats_.cycleCount() >= report_window_cycles_) {
+            const auto report = timing_stats_.snapshotAndReset();
+            RCLCPP_INFO(diag_node_->get_logger(), "%s",
+                        ServoTimingStats::formatReport(report).c_str());
         }
     }else{
         // 机器人状态异常
@@ -343,9 +464,12 @@ int AuboHardwareInterface::stopServoMode()
     return 0;
 }
 
-int AuboHardwareInterface::Servoj(
+ServojCallResult AuboHardwareInterface::Servoj(
     const std::array<double, 6> joint_position_command)
 {
+    ServojCallResult result;
+    const auto t_start = std::chrono::steady_clock::now();
+
     // 接口调用 : 获取机器人的名字
     auto robot_name = rpc_client_->getRobotNames().front();
 
@@ -353,27 +477,50 @@ int AuboHardwareInterface::Servoj(
     for (size_t i = 0; i < traj.size(); i++) {
         traj[i] = joint_position_command[i];
     }
-    
+
     if(!rpc_client_->getRobotInterface(robot_name)
                 ->getMotionControl()
                 ->isServoModeEnabled()){
-                
+
         rpc_client_->getRobotInterface(robot_name)
         ->getMotionControl()
-        ->setServoMode(true);           
+        ->setServoMode(true);
     }
-    // 接口调用: servoJoint
+    // 接口调用: servoJoint —— `t` 使用配置的 servoj_time_, 与控制周期匹配
+    int servoJoint_num = 0;
     while (true) {
-        int servoJoint_num = rpc_client_->getRobotInterface(robot_name)
-                                ->getMotionControl()
-                                ->servoJoint(traj, 0.2, 0.2, 0.01, 0.1, 200);
-        if(servoJoint_num != 2){
+        const auto rpc_start = std::chrono::steady_clock::now();
+        servoJoint_num = rpc_client_->getRobotInterface(robot_name)
+                             ->getMotionControl()
+                             ->servoJoint(traj, kServojAcc, kServojVel,
+                                          servoj_time_, kServojLookahead,
+                                          kServojGain);
+        result.rpc_duration_s =
+            std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - rpc_start)
+                .count();
+        if (servoJoint_num != 2) { // 2 == AUBO_QUEUE_FULL
             break;
+        }
+        ++result.queue_full_retries;
+        // Observational only: the unbounded queue-full retry is retained this
+        // phase (bounded policy is deferred until instrumentation quantifies
+        // it); surface a stuck loop so it is at least visible.
+        if (diag_node_ && (result.queue_full_retries % 100) == 0) {
+            RCLCPP_WARN_THROTTLE(
+                diag_node_->get_logger(), steady_clock_, 1000,
+                "servoj queue-full retrying (retries=%d)",
+                result.queue_full_retries);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
-    return 0;
+    result.return_code = servoJoint_num;
+    result.total_duration_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                      t_start)
+            .count();
+    return result;
 }
 // 设置rtde输入
 void AuboHardwareInterface::setInput(RtdeClientPtr cli)

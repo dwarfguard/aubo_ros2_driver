@@ -84,6 +84,15 @@ def generate_launch_description():
     )
     declared_arguments.append(
         DeclareLaunchArgument(
+            "servoj_time",
+            default_value="0.005",
+            description="ServoJ interpolation time t (s). Must match the "
+            "controllers_file update period (1 / update_rate): 0.005 for the "
+            "200 Hz profile, 0.008 for aubo_controllers_125hz.yaml.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
             "initial_joint_controller",
             default_value="joint_trajectory_controller",
             description="Robot controller to start.",
@@ -105,6 +114,7 @@ def generate_launch_description():
     fake_sensor_commands = LaunchConfiguration("fake_sensor_commands")
     robot_ip = LaunchConfiguration("robot_ip")
     aubo_type = LaunchConfiguration("aubo_type")
+    servoj_time = LaunchConfiguration("servoj_time")
     initial_joint_controller = LaunchConfiguration("initial_joint_controller")
     launch_rviz = LaunchConfiguration("launch_rviz")
 
@@ -128,7 +138,10 @@ def generate_launch_description():
             "aubo_type:=",
             aubo_type,
             " ",
-           
+            "servoj_time:=",
+            servoj_time,
+            " ",
+
         ]
     )
     robot_description = {"robot_description": robot_description_content}
