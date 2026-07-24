@@ -29,6 +29,8 @@ struct ServojCallResult {
     int queue_full_retries{ 0 };    // count of rc == AUBO_QUEUE_FULL(2) retries
     double rpc_duration_s{ 0.0 };   // duration of the final servoJoint() RPC only
     double total_duration_s{ 0.0 }; // whole Servoj(): mode-check RPCs + retries
+    bool queue_full_encountered{ false }; // >=1 attempt hit AUBO_QUEUE_FULL(2)
+    bool queue_full_dropped{ false };     // gave up still-full; command not sent
 };
 
 // Fixed-capacity accumulator.  All storage is allocated at construction; the
@@ -59,9 +61,11 @@ public:
         std::size_t max_consecutive_late{ 0 };
         std::size_t current_consecutive_late{ 0 };
         // Queue-full tracking.
-        std::size_t queue_full_events{ 0 };  // cycles with >= 1 retry
-        std::size_t queue_full_retries{ 0 }; // total retries summed
+        std::size_t queue_full_events{ 0 };  // cycles that hit AUBO_QUEUE_FULL
+        std::size_t queue_full_retries{ 0 }; // total bounded retries summed
         double queue_full_blocked_s{ 0.0 };  // wall time in cycles that retried
+        std::size_t queue_full_drops{ 0 };   // cycles that dropped the command
+        std::size_t max_consecutive_queue_full{ 0 }; // longest dropped-cycle run
         // servoJoint() return codes.
         std::size_t rc_ok{ 0 };
         std::size_t rc_busy{ 0 };          // 3  AUBO_BUSY
@@ -98,15 +102,27 @@ public:
             total_max_s_ = r.total_duration_s;
         }
 
-        if (r.queue_full_retries > 0) {
+        if (r.queue_full_encountered) {
             ++queue_full_events_;
             queue_full_retries_ +=
                 static_cast<std::size_t>(r.queue_full_retries);
+        }
+        if (r.queue_full_retries > 0) {
             queue_full_blocked_s_ += r.total_duration_s;
+        }
+        if (r.queue_full_dropped) {
+            ++queue_full_drops_;
+            ++current_consecutive_queue_full_;
+            if (current_consecutive_queue_full_ > max_consecutive_queue_full_) {
+                max_consecutive_queue_full_ = current_consecutive_queue_full_;
+            }
+        } else {
+            current_consecutive_queue_full_ = 0;
         }
 
         switch (r.return_code) {
         case 0:   ++rc_ok_; break;
+        case 2:   break; // AUBO_QUEUE_FULL: accounted via queue_full_* above
         case 3:   ++rc_busy_; break;
         case -1:  ++rc_bad_state_; break;
         case -5:  ++rc_invl_arg_; break;
@@ -169,6 +185,8 @@ public:
         rep.queue_full_events = queue_full_events_;
         rep.queue_full_retries = queue_full_retries_;
         rep.queue_full_blocked_s = queue_full_blocked_s_;
+        rep.queue_full_drops = queue_full_drops_;
+        rep.max_consecutive_queue_full = max_consecutive_queue_full_;
 
         rep.rc_ok = rc_ok_;
         rep.rc_busy = rc_busy_;
@@ -205,6 +223,8 @@ public:
           << " qf_events=" << r.queue_full_events
           << ",qf_retries=" << r.queue_full_retries
           << ",qf_blocked_ms=" << ms(r.queue_full_blocked_s)
+          << ",qf_drops=" << r.queue_full_drops
+          << ",qf_run_max=" << r.max_consecutive_queue_full
           << " rc=ok:" << r.rc_ok
           << ",busy:" << r.rc_busy
           << ",bad:" << r.rc_bad_state
@@ -299,6 +319,9 @@ private:
         queue_full_events_ = 0;
         queue_full_retries_ = 0;
         queue_full_blocked_s_ = 0.0;
+        queue_full_drops_ = 0;
+        max_consecutive_queue_full_ = 0;
+        current_consecutive_queue_full_ = 0;
         rc_ok_ = 0;
         rc_busy_ = 0;
         rc_bad_state_ = 0;
@@ -349,6 +372,9 @@ private:
     std::size_t queue_full_events_{ 0 };
     std::size_t queue_full_retries_{ 0 };
     double queue_full_blocked_s_{ 0.0 };
+    std::size_t queue_full_drops_{ 0 };
+    std::size_t max_consecutive_queue_full_{ 0 };
+    std::size_t current_consecutive_queue_full_{ 0 };
     std::size_t rc_ok_{ 0 };
     std::size_t rc_busy_{ 0 };
     std::size_t rc_bad_state_{ 0 };

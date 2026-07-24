@@ -9,6 +9,9 @@
 
 #include <algorithm>
 #include <utility>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 
 // ros2_control hardware_interface
 #include "hardware_interface/hardware_info.hpp"
@@ -145,12 +148,25 @@ private:
     static constexpr double kServojLookahead = 0.1; // s
     static constexpr int kServojGain = 200;
 
+    // Bounded queue-full policy (remediation plan section 7 "Queue-full
+    // Policy").  On AUBO_QUEUE_FULL the command is retried at most this many
+    // times and then dropped; the next control cycle resends a fresher command
+    // (nothing stale is buffered).  Default 0 means the RT write thread never
+    // sleeps on back-pressure — the unbounded blocking retry was the dominant
+    // timing disturbance in the 2026-07-24 matched-timing trials.
+    static constexpr int kServojMaxQueueFullRetries = 0;
+    static constexpr int kServojQueueFullRetrySleepMs = 5;
+
     // Timing/return-code accumulator; reported ~every report_window_cycles_.
     ServoTimingStats timing_stats_{ 2048 };
     std::size_t report_window_cycles_{ 400 }; // ~2 s at servoj_time_ = 5 ms
 
     // Timing-mismatch guard state.
     int mismatch_streak_{ 0 };
+    // Consecutive control cycles whose command was dropped because the servo
+    // queue stayed full.  A sustained run latches timing_fault_latched_ (same
+    // transient-tolerant pattern as mismatch_streak_).
+    int queue_full_drop_streak_{ 0 };
     bool timing_fault_latched_{ false };
 
     // Lightweight node used solely so diagnostics reach /rosout (it is never
@@ -158,6 +174,22 @@ private:
     // throttled log macros.
     rclcpp::Node::SharedPtr diag_node_;
     rclcpp::Clock steady_clock_{ RCL_STEADY_TIME };
+
+    // Off-RT diagnostics worker (remediation plan Phase 2A: diagnostics must not
+    // add timing load to the control thread).  write() hands the POD timing
+    // Report to this worker via diag_reports_; the worker does the string
+    // formatting and the /rosout publish.  The RT thread only ever does a brief
+    // POD push under diag_mtx_ and a notify — never formatting or I/O.
+    std::thread diag_worker_;
+    std::mutex diag_mtx_;
+    std::condition_variable diag_cv_;
+    std::deque<ServoTimingStats::Report> diag_reports_;
+    bool diag_worker_stop_{ false };
+    static constexpr std::size_t kMaxPendingReports = 32;
+
+    void startDiagWorker();
+    void stopDiagWorker();
+    void diagWorkerLoop();
 };
 } // namespace aubo_driver
 

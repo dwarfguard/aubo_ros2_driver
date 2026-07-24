@@ -18,13 +18,15 @@ using aubo_driver::ServoTimingStats;
 namespace {
 
 ServojCallResult cycle(int rc, double rpc_s, double total_s = 0.0,
-                       int retries = 0)
+                       int retries = 0, bool dropped = false)
 {
     ServojCallResult r;
     r.return_code = rc;
     r.rpc_duration_s = rpc_s;
     r.total_duration_s = (total_s > 0.0) ? total_s : rpc_s;
     r.queue_full_retries = retries;
+    r.queue_full_encountered = (retries > 0) || dropped || (rc == 2);
+    r.queue_full_dropped = dropped;
     return r;
 }
 
@@ -135,6 +137,62 @@ TEST(ServoTimingStats, QueueFullAccounting)
     EXPECT_EQ(rep.queue_full_events, 2u);
     EXPECT_EQ(rep.queue_full_retries, 5u);
     EXPECT_NEAR(rep.queue_full_blocked_s, 0.030, 1e-12);
+}
+
+// 5b. Bounded queue-full policy: dropped cycles are counted, their consecutive
+// run is tracked, and a delivered cycle resets the run.
+TEST(ServoTimingStats, QueueFullDropsAndRuns)
+{
+    ServoTimingStats stats(64, 0.005);
+    stats.recordCycle(0.005, cycle(0, 0.001));                    // delivered
+    stats.recordCycle(0.005, cycle(2, 0.001, 0.001, 0, true));    // drop (run 1)
+    stats.recordCycle(0.005, cycle(2, 0.001, 0.001, 0, true));    // drop (run 2)
+    stats.recordCycle(0.005, cycle(2, 0.001, 0.001, 0, true));    // drop (run 3)
+    stats.recordCycle(0.005, cycle(0, 0.001));                    // delivered, resets
+    stats.recordCycle(0.005, cycle(2, 0.001, 0.001, 0, true));    // drop (run 1)
+    const auto rep = stats.snapshotAndReset();
+    EXPECT_EQ(rep.queue_full_events, 4u);           // every dropped cycle hit full
+    EXPECT_EQ(rep.queue_full_drops, 4u);
+    EXPECT_EQ(rep.max_consecutive_queue_full, 3u);
+    EXPECT_EQ(rep.rc_ok, 2u);
+}
+
+// A dropped cycle carries rc 2; it must NOT be bucketed as an unexpected code.
+TEST(ServoTimingStats, QueueFullNotCountedAsOtherRc)
+{
+    ServoTimingStats stats(16, 0.005);
+    stats.recordCycle(0.005, cycle(2, 0.001, 0.001, 0, true));
+    const auto rep = stats.snapshotAndReset();
+    EXPECT_EQ(rep.rc_other, 0u);
+    EXPECT_EQ(rep.last_other_rc, 0);
+    EXPECT_EQ(rep.rc_ok, 0u);        // the command was not delivered
+    EXPECT_EQ(rep.queue_full_drops, 1u);
+}
+
+// A bounded retry that eventually succeeds counts an event + its retries, but
+// no drop, and reports the blocked wall time.
+TEST(ServoTimingStats, QueueFullRetryThenDeliver)
+{
+    ServoTimingStats stats(16, 0.005);
+    stats.recordCycle(0.011, cycle(0, 0.001, 0.011, 2)); // 2 retries then ok
+    const auto rep = stats.snapshotAndReset();
+    EXPECT_EQ(rep.queue_full_events, 1u);
+    EXPECT_EQ(rep.queue_full_retries, 2u);
+    EXPECT_EQ(rep.queue_full_drops, 0u);
+    EXPECT_NEAR(rep.queue_full_blocked_s, 0.011, 1e-12);
+    EXPECT_EQ(rep.rc_ok, 1u);
+}
+
+// formatReport exposes the new qf_drops / qf_run_max fields.
+TEST(ServoTimingStats, FormatReportHasQueueFullDropFields)
+{
+    ServoTimingStats stats(16, 0.005);
+    stats.recordCycle(0.005, cycle(2, 0.001, 0.001, 0, true));
+    stats.recordCycle(0.005, cycle(0, 0.001));
+    const std::string line =
+        ServoTimingStats::formatReport(stats.snapshotAndReset());
+    EXPECT_NE(line.find("qf_drops=1"), std::string::npos);
+    EXPECT_NE(line.find("qf_run_max=1"), std::string::npos);
 }
 
 // 6. Late-cycle detection and consecutive-run tracking.

@@ -9,6 +9,7 @@ namespace aubo_driver {
 
 AuboHardwareInterface::~AuboHardwareInterface()
 {
+    stopDiagWorker();
     stopServoMode();
 }
 bool AuboHardwareInterface::OnActive()
@@ -187,6 +188,8 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_activate(
         servoj_time_, kServojAcc, kServojVel, kServojLookahead, kServojGain,
         report_window_cycles_);
 
+    startDiagWorker();
+
     OnActive();
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     readActualQ();
@@ -331,7 +334,32 @@ hardware_interface::return_type AuboHardwareInterface::write(
 
         if (ok) {
             timing_stats_.recordCycle(period.seconds(), res);
-            if (res.return_code != 0 && diag_node_) {
+
+            // Queue-full escalation (remediation plan section 7).  A dropped
+            // cycle means the newest command was not delivered because the
+            // robot servo queue stayed full even after the bounded retry.
+            // Transient bursts are tolerated; sustained saturation for a full
+            // report window latches a control fault and stops streaming — the
+            // same transient-tolerant pattern as the timing-mismatch latch.
+            if (res.queue_full_dropped) {
+                if (++queue_full_drop_streak_ >
+                    static_cast<int>(report_window_cycles_)) {
+                    timing_fault_latched_ = true;
+                    RCLCPP_ERROR(
+                        diag_node_ ? diag_node_->get_logger()
+                                   : rclcpp::get_logger("AuboHardwareInterface"),
+                        "ServoJ queue persistently full: %d consecutive "
+                        "commands dropped; latching fault and stopping stream.",
+                        queue_full_drop_streak_);
+                    return hardware_interface::return_type::ERROR;
+                }
+            } else {
+                queue_full_drop_streak_ = 0;
+            }
+
+            // Genuine SDK error codes are surfaced here; queue-full (rc 2) is
+            // expected back-pressure, accounted via the qf_* stats instead.
+            if (res.return_code != 0 && res.return_code != 2 && diag_node_) {
                 RCLCPP_WARN_THROTTLE(diag_node_->get_logger(), steady_clock_,
                                      1000, "servoj_rc code=%d retries=%d",
                                      res.return_code, res.queue_full_retries);
@@ -372,12 +400,21 @@ hardware_interface::return_type AuboHardwareInterface::write(
             }
         }
 
-        // Throttled report (self-gating on cycle count, resets on emit).
+        // Throttled report (self-gating on cycle count, resets on emit).  The
+        // snapshot is cheap and bounded; the string formatting and /rosout
+        // publish are handed to the off-RT diagnostics worker so they add no
+        // timing load to this control thread (remediation plan Phase 2A).
         if (diag_node_ &&
             timing_stats_.cycleCount() >= report_window_cycles_) {
             const auto report = timing_stats_.snapshotAndReset();
-            RCLCPP_INFO(diag_node_->get_logger(), "%s",
-                        ServoTimingStats::formatReport(report).c_str());
+            {
+                std::lock_guard<std::mutex> lk(diag_mtx_);
+                diag_reports_.push_back(report);
+                while (diag_reports_.size() > kMaxPendingReports) {
+                    diag_reports_.pop_front();
+                }
+            }
+            diag_cv_.notify_one();
         }
     }else{
         // 机器人状态异常
@@ -511,9 +548,16 @@ ServojCallResult AuboHardwareInterface::Servoj(
         ->getMotionControl()
         ->setServoMode(true);
     }
-    // 接口调用: servoJoint —— `t` 使用配置的 servoj_time_, 与控制周期匹配
+    // 接口调用: servoJoint —— `t` 使用配置的 servoj_time_, 与控制周期匹配.
+    // Bounded queue-full policy (remediation plan section 7): on AUBO_QUEUE_FULL
+    // the command is retried at most kServojMaxQueueFullRetries times and then
+    // dropped, instead of blocking this RT write thread in an unbounded retry
+    // loop.  Dropping is safe because the newest position command is resent on
+    // the very next control cycle; nothing stale is buffered.  With the default
+    // of 0 retries the write thread never sleeps on back-pressure.
     int servoJoint_num = 0;
-    while (true) {
+    const int max_attempts = 1 + kServojMaxQueueFullRetries;
+    for (int attempt = 0;; ++attempt) {
         const auto rpc_start = std::chrono::steady_clock::now();
         servoJoint_num = rpc_client_->getRobotInterface(robot_name)
                              ->getMotionControl()
@@ -524,20 +568,25 @@ ServojCallResult AuboHardwareInterface::Servoj(
             std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - rpc_start)
                 .count();
-        if (servoJoint_num != 2) { // 2 == AUBO_QUEUE_FULL
+        if (servoJoint_num != 2) { // 2 == AUBO_QUEUE_FULL: accepted or real error
+            break;
+        }
+        result.queue_full_encountered = true;
+        if (attempt + 1 >= max_attempts) {
+            // Bound reached: drop this cycle, keep the newest command for the
+            // next one.  write() latches a fault if this persists.
+            result.queue_full_dropped = true;
             break;
         }
         ++result.queue_full_retries;
-        // Observational only: the unbounded queue-full retry is retained this
-        // phase (bounded policy is deferred until instrumentation quantifies
-        // it); surface a stuck loop so it is at least visible.
-        if (diag_node_ && (result.queue_full_retries % 100) == 0) {
+        if (diag_node_) {
             RCLCPP_WARN_THROTTLE(
                 diag_node_->get_logger(), steady_clock_, 1000,
                 "servoj queue-full retrying (retries=%d)",
                 result.queue_full_retries);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(kServojQueueFullRetrySleepMs));
     }
 
     result.return_code = servoJoint_num;
@@ -546,6 +595,55 @@ ServojCallResult AuboHardwareInterface::Servoj(
                                       t_start)
             .count();
     return result;
+}
+
+void AuboHardwareInterface::startDiagWorker()
+{
+    if (diag_worker_.joinable()) {
+        return; // already running (on_activate may be entered more than once)
+    }
+    {
+        std::lock_guard<std::mutex> lk(diag_mtx_);
+        diag_worker_stop_ = false;
+        diag_reports_.clear();
+    }
+    diag_worker_ = std::thread(&AuboHardwareInterface::diagWorkerLoop, this);
+}
+
+void AuboHardwareInterface::stopDiagWorker()
+{
+    {
+        std::lock_guard<std::mutex> lk(diag_mtx_);
+        diag_worker_stop_ = true;
+    }
+    diag_cv_.notify_all();
+    if (diag_worker_.joinable()) {
+        diag_worker_.join();
+    }
+}
+
+void AuboHardwareInterface::diagWorkerLoop()
+{
+    for (;;) {
+        std::deque<ServoTimingStats::Report> batch;
+        {
+            std::unique_lock<std::mutex> lk(diag_mtx_);
+            diag_cv_.wait(lk, [this] {
+                return diag_worker_stop_ || !diag_reports_.empty();
+            });
+            if (diag_worker_stop_ && diag_reports_.empty()) {
+                return;
+            }
+            batch.swap(diag_reports_);
+        }
+        // Formatting and the /rosout publish happen here, off the RT thread.
+        for (const auto &report : batch) {
+            if (diag_node_) {
+                RCLCPP_INFO(diag_node_->get_logger(), "%s",
+                            ServoTimingStats::formatReport(report).c_str());
+            }
+        }
+    }
 }
 // 设置rtde输入
 void AuboHardwareInterface::setInput(RtdeClientPtr cli)
