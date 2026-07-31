@@ -8,10 +8,16 @@
 #include <limits>
 
 #include <algorithm>
+#include <array>
 #include <utility>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <atomic>
+#include <cstdint>
+#include <fstream>
+
+#include <boost/lockfree/spsc_queue.hpp>
 
 // ros2_control hardware_interface
 #include "hardware_interface/hardware_info.hpp"
@@ -53,6 +59,8 @@ public:
     bool OnActive();
     hardware_interface::CallbackReturn on_activate(
         const rclcpp_lifecycle::State &previous_state);
+    hardware_interface::CallbackReturn on_deactivate(
+        const rclcpp_lifecycle::State &previous_state);
     hardware_interface::CallbackReturn on_init(
         const hardware_interface::HardwareInfo &system_info) final;
     std::vector<hardware_interface::StateInterface> export_state_interfaces()
@@ -72,7 +80,7 @@ public:
 
     void readActualQ();
 
-    void setInput(RtdeClientPtr cli);
+    bool setInput(RtdeClientPtr cli);
 
     bool isServoModeStart();
 
@@ -84,11 +92,12 @@ public:
 
     ServojCallResult Servoj(const std::array<double, 6> joint_position_command);
 
-    void configSubscribe(RtdeClientPtr cli);
+    bool configSubscribe(RtdeClientPtr cli);
 
 private:
     std::shared_ptr<RpcClient> rpc_client_{ nullptr };
     std::shared_ptr<RtdeClient> rtde_client_{ nullptr };
+    MotionControlPtr motion_control_{ nullptr };
     std::vector<std::string> joint_names_;
     std::mutex rtde_mtx_;
     std::string robot_ip_;
@@ -99,7 +108,10 @@ private:
     double speed_scaling_combined_;
     bool controllers_initialized_;
     bool servo_mode_start_{ false };
-    bool position_command_active_{ false };
+    static constexpr std::uint64_t kWriteEnabledBit = std::uint64_t{ 1 } << 63;
+    static constexpr std::uint64_t kWriteCountMask = ~kWriteEnabledBit;
+    std::atomic<std::uint64_t> write_state_{ 0 };
+    std::vector<double> servoj_trajectory_{ std::vector<double>(6, 0.0) };
     bool initialized_;
 
     std::atomic<bool> robot_program_running_;
@@ -156,6 +168,10 @@ private:
     // timing disturbance in the 2026-07-24 matched-timing trials.
     static constexpr int kServojMaxQueueFullRetries = 0;
     static constexpr int kServojQueueFullRetrySleepMs = 5;
+    // Sentinel return_code recorded for a cycle where Servoj() threw (finding
+    // 2.3); distinct from any real SDK code so an exception row is unambiguous
+    // even without the CSV `exc` column.  Not an SDK value.
+    static constexpr int kServojExceptionRc = -1000;
 
     // Timing/return-code accumulator; reported ~every report_window_cycles_.
     ServoTimingStats timing_stats_{ 2048 };
@@ -175,20 +191,67 @@ private:
     rclcpp::Node::SharedPtr diag_node_;
     rclcpp::Clock steady_clock_{ RCL_STEADY_TIME };
 
-    // Off-RT diagnostics worker (remediation plan Phase 2A: diagnostics must not
-    // add timing load to the control thread).  write() hands the POD timing
-    // Report to this worker via diag_reports_; the worker does the string
-    // formatting and the /rosout publish.  The RT thread only ever does a brief
-    // POD push under diag_mtx_ and a notify — never formatting or I/O.
+    // Off-RT diagnostics worker.  RawReport storage is preallocated before the
+    // RT loop starts; the two SPSC queues transfer byte-sized buffer indices,
+    // never the ~33 KiB reports themselves.  The RT producer consumes a free
+    // index and publishes it as ready; the worker finalizes the report and
+    // returns the index.  diag_mtx_/diag_cv_ carry only the shutdown signal.
+    static constexpr std::size_t kReportBufferCount = 3;
+    using ReportBufferIndex = std::uint8_t;
     std::thread diag_worker_;
     std::mutex diag_mtx_;
     std::condition_variable diag_cv_;
-    std::deque<ServoTimingStats::Report> diag_reports_;
     bool diag_worker_stop_{ false };
-    static constexpr std::size_t kMaxPendingReports = 32;
+    std::array<ServoTimingStats::RawReport, kReportBufferCount> report_buffers_{};
+    boost::lockfree::spsc_queue<ReportBufferIndex,
+                                boost::lockfree::capacity<kReportBufferCount>>
+        free_report_buffers_;
+    boost::lockfree::spsc_queue<ReportBufferIndex,
+                                boost::lockfree::capacity<kReportBufferCount>>
+        ready_report_buffers_;
+    std::atomic<std::size_t> report_dropped_{ 0 }; // reports lost if worker stalls
+    std::atomic<bool> report_handoff_fault_{ false };
 
-    void startDiagWorker();
-    void stopDiagWorker();
+    // Full-rate per-ServoJ-call telemetry (remediation plan Phase 2A / finding
+    // 2.1).  Opt-in via the AUBO_SERVOJ_TELEMETRY_CSV environment variable (or a
+    // `servoj_telemetry_csv` hardware parameter); disabled by default so nothing
+    // is captured and no file is written.  write() (the RT producer) pushes one
+    // POD sample per cycle into a wait-free single-producer/single-consumer ring
+    // (boost::lockfree::spsc_queue): the push is lock-free and never blocks the
+    // control loop.  When the ring is full (worker starved) the sample is
+    // dropped and counted instead.  The diagnostics worker (sole consumer)
+    // drains the ring and appends CSV rows off the RT thread.
+    static constexpr std::size_t kSampleBufCap = 4096;
+    std::string telemetry_csv_path_;
+    bool telemetry_enabled_{ false };
+    // Producer = RT write() thread, consumer = diag worker.  Fixed capacity =>
+    // all storage is preallocated; push()/pop() never allocate.
+    boost::lockfree::spsc_queue<ServojSample,
+                                boost::lockfree::capacity<kSampleBufCap>>
+        sample_queue_;
+    std::atomic<std::size_t> sample_dropped_{ 0 }; // producer ++, consumer reads
+    std::uint64_t sample_seq_{ 0 };                // producer-only (finding 2.5)
+    // CSV sink lifecycle (finding 2.4 + follow-up durability).  Capture is
+    // written to `<path>.partial`, opened + header-verified at activation
+    // (fail-fast); the worker is the sole writer afterwards.  On a clean stop
+    // with zero drops the worker atomically renames `.partial` -> the requested
+    // path, so the requested file existing is proof of a complete, valid trail.
+    // Any write failure or dropped sample latches telemetry_error_ and suppresses
+    // the rename, leaving only `.partial` — a durable "incomplete" signal that
+    // needs nothing new written to the (possibly full) filesystem.  Control is
+    // never affected.
+    std::ofstream telemetry_csv_;
+    std::atomic<bool> telemetry_error_{ false };
+
+    bool openTelemetrySink(); // returns false if the CSV cannot be initialised
+    void abortActivation();
+    bool cleanupRobotConnection();
+    void setWritesEnabled(bool enabled);
+    bool tryEnterWrite();
+    bool waitForWritesToFinish();
+
+    bool startDiagWorker();
+    bool stopDiagWorker();
     void diagWorkerLoop();
 };
 } // namespace aubo_driver

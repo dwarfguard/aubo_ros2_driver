@@ -1,57 +1,129 @@
 #include "aubo_hardware_interface.h"
+#include "telemetry_file_utils.h"
 #include <pluginlib/class_list_macros.hpp>
 #include "rclcpp/rclcpp.hpp"
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
-#include <ctime>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstdio>
 namespace aubo_driver {
+
+namespace {
+class InFlightWriteGuard
+{
+public:
+    explicit InFlightWriteGuard(std::atomic<std::uint64_t> &state) : state_(state) {}
+    ~InFlightWriteGuard()
+    {
+        state_.fetch_sub(1, std::memory_order_release);
+    }
+
+private:
+    std::atomic<std::uint64_t> &state_;
+};
+} // namespace
 
 AuboHardwareInterface::~AuboHardwareInterface()
 {
-    stopDiagWorker();
-    stopServoMode();
+    setWritesEnabled(false);
+    waitForWritesToFinish();
+    try {
+        if (servo_mode_start_) {
+            stopServoMode();
+        }
+        stopDiagWorker();
+    } catch (...) {
+        // Destructors must not propagate failures from vendor or thread APIs.
+    }
+    try {
+        cleanupRobotConnection();
+    } catch (...) {
+    }
 }
 bool AuboHardwareInterface::OnActive()
 {
     const std::string robot_ip_ = info_.hardware_parameters["robot_ip"];
     rpc_client_ = std::make_shared<RpcClient>();
 
-    rpc_client_->setRequestTimeout(1000);
+    auto logger = diag_node_ ? diag_node_->get_logger()
+                             : rclcpp::get_logger("AuboHardwareInterface");
+    auto require_zero = [&](const char *operation, int rc) {
+        if (rc == 0) {
+            return true;
+        }
+        RCLCPP_ERROR(logger, "%s failed with SDK code %d", operation, rc);
+        return false;
+    };
+
+    if (!require_zero("RPC request-timeout setup",
+                      rpc_client_->setRequestTimeout(1000))) {
+        return false;
+    }
     // 接口调用: 连接到 RPC 服务
-    rpc_client_->connect(robot_ip_, 30004);
+    if (!require_zero("RPC connect", rpc_client_->connect(robot_ip_, 30004))) {
+        return false;
+    }
     // 接口调用: 登录
-    rpc_client_->login("aubo", "123456");
+    if (!require_zero("RPC login", rpc_client_->login("aubo", "123456"))) {
+        return false;
+    }
 
     rtde_client_ = std::make_shared<RtdeClient>();
     // 接口调用: 连接到 RTDE 服务
-    rtde_client_->connect(robot_ip_, 30010);
-    // 接口调用: 登录
-    rtde_client_->login("aubo", "123456");
-    int topic = rtde_client_->setTopic(false, { "R1_message" }, 200, 0);
-    if (topic < 0) {
-        std::cout << "Set topic fail!" << std::endl;
+    if (!require_zero("RTDE connect", rtde_client_->connect(robot_ip_, 30010))) {
+        return false;
     }
-    rtde_client_->subscribe(topic, [](InputParser &parser) {
-        arcs::common_interface::RobotMsgVector msgs;
-        msgs = parser.popRobotMsgVector();
-        for (size_t i = 0; i < msgs.size(); i++) {
-            auto &msg = msgs[i];
-        }
+    // 接口调用: 登录
+    if (!require_zero("RTDE login", rtde_client_->login("aubo", "123456"))) {
+        return false;
+    }
+    int topic = rtde_client_->setTopic(false, { "R1_message" }, 200, 0);
+    if (topic != 0) {
+        RCLCPP_ERROR(logger,
+                     "RTDE message topic setup failed: expected channel 0, got %d",
+                     topic);
+        return false;
+    }
+    const int subscribe_rc = rtde_client_->subscribe(topic, [](InputParser &parser) {
+        (void)parser.popRobotMsgVector();
     });
-    robot_name_ = rpc_client_->getRobotNames().front();
+    if (!require_zero("RTDE message subscription", subscribe_rc)) {
+        return false;
+    }
 
-    rpc_client_->getRobotInterface(robot_name_)
-    ->getRobotConfig()
-    ->setHardwareCustomParameters("[joint_func] \n vff_enable = false\n");
+    const auto robot_names = rpc_client_->getRobotNames();
+    if (robot_names.empty()) {
+        RCLCPP_ERROR(logger, "RPC returned no robot names after login");
+        return false;
+    }
+    robot_name_ = robot_names.front();
+    motion_control_ =
+        rpc_client_->getRobotInterface(robot_name_)->getMotionControl();
+    if (!motion_control_) {
+        RCLCPP_ERROR(logger, "RPC returned no motion-control interface");
+        return false;
+    }
+
+    const int config_rc = rpc_client_->getRobotInterface(robot_name_)
+                              ->getRobotConfig()
+                              ->setHardwareCustomParameters(
+                                  "[joint_func] \n vff_enable = false\n");
+    if (!require_zero("Robot custom-parameter setup", config_rc)) {
+        return false;
+    }
 
     std::cout << "vff_enable = false" << std::endl;
 
     // 设置rtde输入
-    setInput(rtde_client_);
+    if (!setInput(rtde_client_)) {
+        return false;
+    }
 
     // 配置输出
-    configSubscribe(rtde_client_);
+    if (!configSubscribe(rtde_client_)) {
+        return false;
+    }
 
     return true;
 }
@@ -125,6 +197,21 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_init(
     report_window_cycles_ =
         static_cast<std::size_t>(std::lround(2.0 / servoj_time_));
 
+    // Full-rate ServoJ telemetry sink (finding 2.1): opt-in, off by default.
+    // Prefer an explicit `servoj_telemetry_csv` hardware parameter; otherwise
+    // fall back to the AUBO_SERVOJ_TELEMETRY_CSV environment variable so the
+    // capture can be enabled without a description/launch change.
+    telemetry_csv_path_.clear();
+    auto tel_it = info_.hardware_parameters.find("servoj_telemetry_csv");
+    if (tel_it != info_.hardware_parameters.end() && !tel_it->second.empty()) {
+        telemetry_csv_path_ = tel_it->second;
+    } else if (const char *env = std::getenv("AUBO_SERVOJ_TELEMETRY_CSV")) {
+        telemetry_csv_path_ = env;
+    }
+    // The sink is opened (and reported) at activation by openTelemetrySink();
+    // here we only resolve whether it was requested.
+    telemetry_enabled_ = !telemetry_csv_path_.empty();
+
     for (const hardware_interface::ComponentInfo &joint : info_.joints) {
         // RRBotSystemPositionOnly has exactly one state and command interface
         // on each joint
@@ -188,19 +275,76 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_activate(
         servoj_time_, kServojAcc, kServojVel, kServojLookahead, kServojGain,
         report_window_cycles_);
 
-    startDiagWorker();
+    try {
+        // Sink creation, worker startup, and robot bring-up form one transaction.
+        // abortActivation() handles failures before or after worker ownership of
+        // the stream, including std::thread construction failure.
+        if (!openTelemetrySink() || !startDiagWorker()) {
+            abortActivation();
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        if (!OnActive()) {
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "Robot bring-up failed; aborting activation.");
+            abortActivation();
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        readActualQ();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    OnActive();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    readActualQ();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-    if (!initialized_) {
-        //获取初始状态
-        aubo_position_commands_ = actual_q_copy_;
-        initialized_ = true;
+        if (!initialized_) {
+            //获取初始状态
+            aubo_position_commands_ = actual_q_copy_;
+            initialized_ = true;
+        }
+    } catch (const std::exception &e) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "Exception during robot bring-up: %s; aborting activation.",
+                     e.what());
+        abortActivation();
+        return hardware_interface::CallbackReturn::ERROR;
+    } catch (...) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "Unknown exception during robot bring-up; aborting activation.");
+        abortActivation();
+        return hardware_interface::CallbackReturn::ERROR;
     }
+
     return hardware_interface::CallbackReturn::SUCCESS;
+}
+
+hardware_interface::CallbackReturn AuboHardwareInterface::on_deactivate(
+    const rclcpp_lifecycle::State & /*previous_state*/)
+{
+    // Prevent new writes and wait for an already-running SDK call/sample push to
+    // finish before stopping the sole telemetry consumer or resetting clients.
+    setWritesEnabled(false);
+    if (!waitForWritesToFinish()) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "Timed out waiting for the active ServoJ write to finish");
+        return hardware_interface::CallbackReturn::ERROR;
+    }
+    try {
+        if (servo_mode_start_ && stopServoMode() != 0) {
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "Could not disable Servo mode during deactivation");
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+    } catch (const std::exception &e) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "Exception disabling Servo mode during deactivation: %s",
+                     e.what());
+        return hardware_interface::CallbackReturn::ERROR;
+    }
+
+    if (!stopDiagWorker()) {
+        return hardware_interface::CallbackReturn::ERROR;
+    }
+    const bool cleanup_ok = cleanupRobotConnection();
+    initialized_ = false;
+    return cleanup_ok ? hardware_interface::CallbackReturn::SUCCESS
+                      : hardware_interface::CallbackReturn::ERROR;
 }
 
 std::vector<hardware_interface::StateInterface>
@@ -255,7 +399,12 @@ AuboHardwareInterface::perform_command_mode_switch(
     const bool stops_position = contains_position_interface(stop_interfaces);
 
     if (stops_position && !starts_position) {
-        position_command_active_ = false;
+        setWritesEnabled(false);
+        if (!waitForWritesToFinish()) {
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "Timed out waiting for ServoJ write before mode switch");
+            return hardware_interface::return_type::ERROR;
+        }
         if (stopServoMode() != 0) {
             RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
                          "Failed to release Aubo servo mode");
@@ -280,7 +429,7 @@ AuboHardwareInterface::perform_command_mode_switch(
                          "Failed to acquire Aubo servo mode");
             return hardware_interface::return_type::ERROR;
         }
-        position_command_active_ = true;
+        setWritesEnabled(true);
         RCLCPP_INFO(rclcpp::get_logger("AuboHardwareInterface"),
                     "Position controller acquired servo mode at the measured joint pose");
     }
@@ -303,9 +452,10 @@ hardware_interface::return_type AuboHardwareInterface::read(
 hardware_interface::return_type AuboHardwareInterface::write(
     const rclcpp::Time &time, const rclcpp::Duration &period)
 {
-    if (!position_command_active_) {
+    if (!tryEnterWrite()) {
         return hardware_interface::return_type::OK;
     }
+    InFlightWriteGuard write_guard(write_state_);
 
     if (timing_fault_latched_) {
         RCLCPP_ERROR_THROTTLE(
@@ -316,23 +466,61 @@ hardware_interface::return_type AuboHardwareInterface::write(
             "update_rate/servoj_time and restart the driver.");
         return hardware_interface::return_type::ERROR;
     }
+    if (report_handoff_fault_.load(std::memory_order_acquire)) {
+        RCLCPP_ERROR_THROTTLE(
+            diag_node_ ? diag_node_->get_logger()
+                       : rclcpp::get_logger("AuboHardwareInterface"),
+            steady_clock_, 1000,
+            "ServoJ diagnostics buffer ownership fault; refusing to stream");
+        return hardware_interface::return_type::ERROR;
+    }
 
     if (robot_mode_ == RobotModeType::Running && (safety_mode_ ==
         SafetyModeType::Normal || safety_mode_ == SafetyModeType::ReducedMode)) {
         ServojCallResult res;
-        bool ok = true;
+        // Servoj() no longer throws — it flags res.servoj_exception instead, so
+        // every cycle (including a failed one) is represented.  This catch is
+        // belt-and-braces for anything outside that contract.
         try {
             res = Servoj(aubo_position_commands_);
         } catch (const std::exception &e) {
-            ok = false;
-            timing_stats_.recordException(period.seconds());
+            res.servoj_exception = true;
+            res.return_code = kServojExceptionRc;
             if (diag_node_) {
                 RCLCPP_ERROR_THROTTLE(diag_node_->get_logger(), steady_clock_,
                                       1000, "servoj exception: %s", e.what());
             }
         }
 
-        if (ok) {
+        // Full-rate per-call telemetry (findings 2.1/2.3/2.5).  One POD sample
+        // per cycle — success OR exception — handed to the off-RT worker via a
+        // wait-free SPSC ring.  seq advances every cycle regardless of push
+        // success, so a dropped push leaves a detectable gap in the CSV.  The
+        // push is lock-free and never blocks this control thread; on a full ring
+        // (worker starved) the sample is dropped and counted.  Skipped once the
+        // sink has failed (finding 2.4) and zero cost when disabled.
+        if (telemetry_enabled_ &&
+            !telemetry_error_.load(std::memory_order_relaxed)) {
+            ServojSample s;
+            s.seq = sample_seq_++;
+            s.t_ros_s = time.seconds();         // control-cycle stamp (ROS)
+            s.t_wall_s = res.rpc_call_wall_s;   // monotonic servoJoint() call time
+            s.t_call_ros_s = res.rpc_call_ros_s; // system/ROS time at SDK boundary
+            for (int i = 0; i < 6; ++i) {
+                s.cmd[i] = aubo_position_commands_[i];
+            }
+            s.servoj_t_s = servoj_time_;
+            s.rpc_duration_s = res.rpc_duration_s;
+            s.return_code = res.return_code;
+            s.queue_full_retries = res.queue_full_retries;
+            s.queue_full_dropped = res.queue_full_dropped;
+            s.servoj_exception = res.servoj_exception;
+            if (!sample_queue_.push(s)) {
+                sample_dropped_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        if (!res.servoj_exception) {
             timing_stats_.recordCycle(period.seconds(), res);
 
             // Queue-full escalation (remediation plan section 7).  A dropped
@@ -364,6 +552,8 @@ hardware_interface::return_type AuboHardwareInterface::write(
                                      1000, "servoj_rc code=%d retries=%d",
                                      res.return_code, res.queue_full_retries);
             }
+        } else {
+            timing_stats_.recordException(period.seconds());
         }
 
         // Timing-mismatch guard (two tiers).  Compare the recent measured
@@ -400,21 +590,24 @@ hardware_interface::return_type AuboHardwareInterface::write(
             }
         }
 
-        // Throttled report (self-gating on cycle count, resets on emit).  The
-        // snapshot is cheap and bounded; the string formatting and /rosout
-        // publish are handed to the off-RT diagnostics worker so they add no
-        // timing load to this control thread (remediation plan Phase 2A).
+        // Throttled report (self-gating on cycle count, resets on emit).  The RT
+        // thread copies the active window into an already initialized member
+        // buffer and queues only its index.  There is no stack-sized RawReport,
+        // full-object queue copy, allocation, sorting, mutex, formatting, or I/O.
         if (diag_node_ &&
             timing_stats_.cycleCount() >= report_window_cycles_) {
-            const auto report = timing_stats_.snapshotAndReset();
-            {
-                std::lock_guard<std::mutex> lk(diag_mtx_);
-                diag_reports_.push_back(report);
-                while (diag_reports_.size() > kMaxPendingReports) {
-                    diag_reports_.pop_front();
+            ReportBufferIndex index = 0;
+            if (!free_report_buffers_.pop(index)) {
+                timing_stats_.discardAndReset();
+                report_dropped_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                timing_stats_.snapshotRawAndReset(report_buffers_[index]);
+                if (!ready_report_buffers_.push(index)) {
+                    report_dropped_.fetch_add(1, std::memory_order_relaxed);
+                    report_handoff_fault_.store(true, std::memory_order_release);
+                    return hardware_interface::return_type::ERROR;
                 }
             }
-            diag_cv_.notify_one();
         }
     }else{
         // 机器人状态异常
@@ -465,22 +658,15 @@ int AuboHardwareInterface::startServoMode()
     if (servo_mode_start_) {
         return 0;
     }
-    // 接口调用 : 获取机器人的名字
-    auto robot_name = rpc_client_->getRobotNames().front();
-
     //开启servo模式
-    rpc_client_->getRobotInterface(robot_name)
-        ->getMotionControl()
-        ->setServoMode(true);
+    if (!motion_control_ || motion_control_->setServoMode(true) != 0) {
+        return -1;
+    }
     int i = 0;
-    while (!rpc_client_->getRobotInterface(robot_name)
-                ->getMotionControl()
-                ->isServoModeEnabled()) {
+    while (!motion_control_->isServoModeEnabled()) {
         if (i++ > 5) {
             std::cout << "Servo Mode enable fail! Servo Mode is "
-                      << rpc_client_->getRobotInterface(robot_name)
-                             ->getMotionControl()
-                             ->isServoModeEnabled()
+                      << motion_control_->isServoModeEnabled()
                       << std::endl;
             return -1;
         }
@@ -495,27 +681,29 @@ int AuboHardwareInterface::stopServoMode()
     if (!servo_mode_start_) {
         return 0;
     }
-    // 接口调用 : 获取机器人的名字
-    auto robot_name = rpc_client_->getRobotNames().front();
-
-    while (!rpc_client_->getRobotInterface(robot_name)
-                ->getRobotState()
-                ->isSteady()) {
+    if (!motion_control_ || !rpc_client_) {
+        return -1;
+    }
+    auto robot = rpc_client_->getRobotInterface(robot_name_);
+    constexpr int kSteadyWaitAttempts = 400;
+    int steady_attempt = 0;
+    while (!robot->getRobotState()->isSteady()) {
+        if (++steady_attempt >= kSteadyWaitAttempts) {
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "Timed out waiting for robot to become steady before disabling Servo mode");
+            return -1;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     // 关闭servo模式
     int i = 0;
-    rpc_client_->getRobotInterface(robot_name)
-        ->getMotionControl()
-        ->setServoMode(false);
-    while (rpc_client_->getRobotInterface(robot_name)
-               ->getMotionControl()
-               ->isServoModeEnabled()) {
+    if (motion_control_->setServoMode(false) != 0) {
+        return -1;
+    }
+    while (motion_control_->isServoModeEnabled()) {
         if (i++ > 5) {
             std::cout << "Servo Mode disable fail! Servo Mode is "
-                      << rpc_client_->getRobotInterface(robot_name)
-                             ->getMotionControl()
-                             ->isServoModeEnabled()
+                      << motion_control_->isServoModeEnabled()
                       << std::endl;
             return -1;
         }
@@ -532,64 +720,71 @@ ServojCallResult AuboHardwareInterface::Servoj(
     ServojCallResult result;
     const auto t_start = std::chrono::steady_clock::now();
 
-    // 接口调用 : 获取机器人的名字
-    auto robot_name = rpc_client_->getRobotNames().front();
-
-    std::vector<double> traj(6, 0);
-    for (size_t i = 0; i < traj.size(); i++) {
-        traj[i] = joint_position_command[i];
-    }
-
-    if(!rpc_client_->getRobotInterface(robot_name)
-                ->getMotionControl()
-                ->isServoModeEnabled()){
-
-        rpc_client_->getRobotInterface(robot_name)
-        ->getMotionControl()
-        ->setServoMode(true);
-    }
-    // 接口调用: servoJoint —— `t` 使用配置的 servoj_time_, 与控制周期匹配.
-    // Bounded queue-full policy (remediation plan section 7): on AUBO_QUEUE_FULL
-    // the command is retried at most kServojMaxQueueFullRetries times and then
-    // dropped, instead of blocking this RT write thread in an unbounded retry
-    // loop.  Dropping is safe because the newest position command is resent on
-    // the very next control cycle; nothing stale is buffered.  With the default
-    // of 0 retries the write thread never sleeps on back-pressure.
-    int servoJoint_num = 0;
-    const int max_attempts = 1 + kServojMaxQueueFullRetries;
-    for (int attempt = 0;; ++attempt) {
-        const auto rpc_start = std::chrono::steady_clock::now();
-        servoJoint_num = rpc_client_->getRobotInterface(robot_name)
-                             ->getMotionControl()
-                             ->servoJoint(traj, kServojAcc, kServojVel,
-                                          servoj_time_, kServojLookahead,
-                                          kServojGain);
-        result.rpc_duration_s =
-            std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - rpc_start)
-                .count();
-        if (servoJoint_num != 2) { // 2 == AUBO_QUEUE_FULL: accepted or real error
-            break;
+    // Instrument at the SDK-call boundary (findings 2.2/2.3): capture the actual
+    // servoJoint() invocation time, and never let an exception escape.  Every
+    // control cycle is therefore represented — including a failed one — with the
+    // timing that is available.  write() inspects result.servoj_exception
+    // instead of catching, so the anomalous cycle still produces a telemetry
+    // row rather than silently disappearing.
+    try {
+        if (!motion_control_) {
+            throw std::runtime_error("motion-control interface is unavailable");
         }
-        result.queue_full_encountered = true;
-        if (attempt + 1 >= max_attempts) {
-            // Bound reached: drop this cycle, keep the newest command for the
-            // next one.  write() latches a fault if this persists.
-            result.queue_full_dropped = true;
-            break;
+        for (size_t i = 0; i < servoj_trajectory_.size(); i++) {
+            servoj_trajectory_[i] = joint_position_command[i];
         }
-        ++result.queue_full_retries;
+
+        // 接口调用: servoJoint —— `t` 使用配置的 servoj_time_, 与控制周期匹配.
+        // Bounded queue-full policy (remediation plan section 7): on AUBO_QUEUE_FULL
+        // the command is retried at most kServojMaxQueueFullRetries times and then
+        // dropped, instead of blocking this RT write thread in an unbounded retry
+        // loop.  Dropping is safe because the newest position command is resent on
+        // the very next control cycle; nothing stale is buffered.  With the default
+        // of 0 retries the write thread never sleeps on back-pressure.
+        int servoJoint_num = 0;
+        const int max_attempts = 1 + kServojMaxQueueFullRetries;
+        for (int attempt = 0;; ++attempt) {
+            // Both clock domains are sampled immediately before the SDK call.
+            // A retry overwrites them, so telemetry always identifies the final
+            // attempt.  The helper also records duration when the call throws.
+            servoJoint_num = invokeTimedServoJoint(
+                [&] {
+                    return motion_control_->servoJoint(
+                        servoj_trajectory_, kServojAcc, kServojVel, servoj_time_,
+                        kServojLookahead, kServojGain);
+                },
+                result);
+            if (servoJoint_num != 2) { // 2 == AUBO_QUEUE_FULL: accepted or real error
+                break;
+            }
+            result.queue_full_encountered = true;
+            if (attempt + 1 >= max_attempts) {
+                // Bound reached: drop this cycle, keep the newest command for the
+                // next one.  write() latches a fault if this persists.
+                result.queue_full_dropped = true;
+                break;
+            }
+            ++result.queue_full_retries;
+            if (diag_node_) {
+                RCLCPP_WARN_THROTTLE(
+                    diag_node_->get_logger(), steady_clock_, 1000,
+                    "servoj queue-full retrying (retries=%d)",
+                    result.queue_full_retries);
+            }
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(kServojQueueFullRetrySleepMs));
+        }
+
+        result.return_code = servoJoint_num;
+    } catch (const std::exception &e) {
+        result.servoj_exception = true;
+        result.return_code = kServojExceptionRc;
         if (diag_node_) {
-            RCLCPP_WARN_THROTTLE(
-                diag_node_->get_logger(), steady_clock_, 1000,
-                "servoj queue-full retrying (retries=%d)",
-                result.queue_full_retries);
+            RCLCPP_ERROR_THROTTLE(diag_node_->get_logger(), steady_clock_, 1000,
+                                  "servoj exception: %s", e.what());
         }
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(kServojQueueFullRetrySleepMs));
     }
 
-    result.return_code = servoJoint_num;
     result.total_duration_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                       t_start)
@@ -597,20 +792,294 @@ ServojCallResult AuboHardwareInterface::Servoj(
     return result;
 }
 
-void AuboHardwareInterface::startDiagWorker()
+bool AuboHardwareInterface::openTelemetrySink()
+{
+    // Called from on_activate() before the worker starts.  Capture is written to
+    // <path>.partial and only renamed to the requested path after a clean,
+    // complete finalize (follow-up finding: durable validity/invalidity — the
+    // requested file existing means a complete, valid trail).  Opening + header-
+    // writing here means an explicitly requested capture that cannot be
+    // initialised fails activation (return false) rather than silently capturing
+    // nothing.  on_deactivate() stops the worker, so every activation reaches
+    // here with no worker running and opens a fresh, verified sink; the diag
+    // worker is the sole writer afterwards.
+    telemetry_error_.store(false, std::memory_order_relaxed);
+    if (!telemetry_enabled_) {
+        return true; // nothing requested; nothing to fail
+    }
+    if (telemetry_csv_.is_open()) {
+        telemetry_csv_.close(); // defensive: fresh stream on each activation
+    }
+
+    auto logger = diag_node_ ? diag_node_->get_logger()
+                             : rclcpp::get_logger("AuboHardwareInterface");
+    const std::string partial = telemetry_csv_path_ + ".partial";
+
+    // Open + verify the partial file first, so a failed activation leaves any
+    // previous output untouched.
+    telemetry_csv_.open(partial, std::ios::out | std::ios::trunc);
+    if (!telemetry_csv_.is_open()) {
+        RCLCPP_ERROR(logger,
+                     "ServoJ telemetry: could not open '%s' for writing; "
+                     "refusing to activate (capture was explicitly requested).",
+                     partial.c_str());
+        return false;
+    }
+    telemetry_csv_ << servojSampleCsvHeader() << '\n';
+    telemetry_csv_.flush();
+    if (!telemetry_csv_.good()) {
+        RCLCPP_ERROR(logger,
+                     "ServoJ telemetry: failed writing header to '%s'; refusing "
+                     "to activate.",
+                     partial.c_str());
+        telemetry_csv_.close();
+        return false;
+    }
+
+    // Partial is ready.  Remove a stale final file from a previous capture to
+    // the same path (it would otherwise look "complete" during this run) and any
+    // legacy .INVALID marker; only a clean finalize rename recreates the final.
+    // The removal result is checked (follow-up finding: unchecked removal could
+    // leave stale, complete-looking output visible if this run's final rename
+    // never happens): anything other than "already absent" (ENOENT) fails
+    // activation, and we drop the just-created partial so a failed activation
+    // leaves nothing behind.
+    auto remove_stale = [&](const std::string &p) -> bool {
+        std::error_code error;
+        if (!removeTelemetryFileIfExists(p, error)) {
+            RCLCPP_ERROR(logger,
+                         "ServoJ telemetry: could not remove stale '%s' (%s); "
+                         "refusing to activate.",
+                         p.c_str(), error.message().c_str());
+            return false;
+        }
+        return true;
+    };
+    if (!remove_stale(telemetry_csv_path_) ||
+        !remove_stale(telemetry_csv_path_ + ".INVALID")) {
+        telemetry_csv_.close();
+        std::error_code ignored;
+        removeTelemetryFileIfExists(partial, ignored);
+        return false;
+    }
+
+    RCLCPP_INFO(logger,
+                "ServoJ per-call telemetry -> %s (finalized to %s on clean stop)",
+                partial.c_str(), telemetry_csv_path_.c_str());
+    return true;
+}
+
+void AuboHardwareInterface::abortActivation()
+{
+    setWritesEnabled(false);
+    waitForWritesToFinish();
+    telemetry_error_.store(true, std::memory_order_relaxed);
+    try {
+        if (!stopDiagWorker()) {
+            return;
+        }
+    } catch (const std::exception &e) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "Could not stop diagnostics worker during rollback: %s",
+                     e.what());
+        return;
+    }
+    if (telemetry_csv_.is_open()) {
+        telemetry_csv_.close();
+    }
+    if (telemetry_enabled_) {
+        const std::string partial = telemetry_csv_path_ + ".partial";
+        std::error_code error;
+        if (!removeTelemetryFileIfExists(partial, error)) {
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "Could not remove failed activation telemetry '%s' (%s)",
+                         partial.c_str(), error.message().c_str());
+        }
+    }
+    cleanupRobotConnection();
+    initialized_ = false;
+    setWritesEnabled(false);
+}
+
+bool AuboHardwareInterface::cleanupRobotConnection()
+{
+    bool clean = true;
+    if (rtde_client_) {
+        try {
+            if (rtde_client_->hasLogined()) {
+                const int rc = rtde_client_->logout();
+                if (rc != 0) {
+                    clean = false;
+                    RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                                 "RTDE logout failed with SDK code %d", rc);
+                }
+            }
+        } catch (const std::exception &e) {
+            clean = false;
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "RTDE logout failed: %s", e.what());
+        } catch (...) {
+            clean = false;
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "RTDE logout failed with an unknown exception");
+        }
+        try {
+            if (rtde_client_->hasConnected()) {
+                const int rc = rtde_client_->disconnect();
+                if (rc != 0) {
+                    clean = false;
+                    RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                                 "RTDE disconnect failed with SDK code %d", rc);
+                }
+            }
+        } catch (const std::exception &e) {
+            clean = false;
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "RTDE disconnect failed: %s", e.what());
+        } catch (...) {
+            clean = false;
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "RTDE disconnect failed with an unknown exception");
+        }
+        rtde_client_.reset();
+    }
+    if (rpc_client_) {
+        try {
+            if (rpc_client_->hasLogined()) {
+                const int rc = rpc_client_->logout();
+                if (rc != 0) {
+                    clean = false;
+                    RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                                 "RPC logout failed with SDK code %d", rc);
+                }
+            }
+        } catch (const std::exception &e) {
+            clean = false;
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "RPC logout failed: %s", e.what());
+        } catch (...) {
+            clean = false;
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "RPC logout failed with an unknown exception");
+        }
+        try {
+            if (rpc_client_->hasConnected()) {
+                const int rc = rpc_client_->disconnect();
+                if (rc != 0) {
+                    clean = false;
+                    RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                                 "RPC disconnect failed with SDK code %d", rc);
+                }
+            }
+        } catch (const std::exception &e) {
+            clean = false;
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "RPC disconnect failed: %s", e.what());
+        } catch (...) {
+            clean = false;
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "RPC disconnect failed with an unknown exception");
+        }
+        rpc_client_.reset();
+    }
+    motion_control_.reset();
+    robot_name_.clear();
+    servo_mode_start_ = false;
+    return clean;
+}
+
+void AuboHardwareInterface::setWritesEnabled(bool enabled)
+{
+    if (enabled) {
+        write_state_.fetch_or(kWriteEnabledBit, std::memory_order_release);
+    } else {
+        write_state_.fetch_and(kWriteCountMask, std::memory_order_acq_rel);
+    }
+}
+
+bool AuboHardwareInterface::tryEnterWrite()
+{
+    std::uint64_t state = write_state_.load(std::memory_order_acquire);
+    while ((state & kWriteEnabledBit) != 0) {
+        if ((state & kWriteCountMask) == kWriteCountMask) {
+            return false;
+        }
+        if (write_state_.compare_exchange_weak(
+                state, state + 1, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AuboHardwareInterface::waitForWritesToFinish()
+{
+    constexpr int kWaitAttempts = 2000;
+    for (int attempt = 0; attempt < kWaitAttempts; ++attempt) {
+        if ((write_state_.load(std::memory_order_acquire) & kWriteCountMask) == 0) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return (write_state_.load(std::memory_order_acquire) & kWriteCountMask) == 0;
+}
+
+bool AuboHardwareInterface::startDiagWorker()
 {
     if (diag_worker_.joinable()) {
-        return; // already running (on_activate may be entered more than once)
+        return true; // already running (on_activate may be entered more than once)
     }
     {
         std::lock_guard<std::mutex> lk(diag_mtx_);
         diag_worker_stop_ = false;
-        diag_reports_.clear();
     }
-    diag_worker_ = std::thread(&AuboHardwareInterface::diagWorkerLoop, this);
+    // Start clean and seed the preallocated report-buffer free list.  No worker
+    // or RT producer is active here.
+    free_report_buffers_.consume_all([](ReportBufferIndex) {});
+    ready_report_buffers_.consume_all([](ReportBufferIndex) {});
+    for (std::size_t i = 0; i < kReportBufferCount; ++i) {
+        free_report_buffers_.push(static_cast<ReportBufferIndex>(i));
+    }
+    report_dropped_.store(0, std::memory_order_relaxed);
+    report_handoff_fault_.store(false, std::memory_order_relaxed);
+    timing_stats_.discardAndReset();
+    mismatch_streak_ = 0;
+    queue_full_drop_streak_ = 0;
+    if (telemetry_enabled_) {
+        sample_queue_.consume_all([](const ServojSample &) {});
+        sample_dropped_.store(0, std::memory_order_relaxed);
+        sample_seq_ = 0;
+    }
+    try {
+        diag_worker_ = std::thread([this] {
+            try {
+                diagWorkerLoop();
+            } catch (const std::exception &e) {
+                telemetry_error_.store(true, std::memory_order_relaxed);
+                if (telemetry_csv_.is_open()) {
+                    telemetry_csv_.close();
+                }
+                RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                             "Diagnostics worker failed: %s", e.what());
+            } catch (...) {
+                telemetry_error_.store(true, std::memory_order_relaxed);
+                if (telemetry_csv_.is_open()) {
+                    telemetry_csv_.close();
+                }
+                RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                             "Diagnostics worker failed with an unknown exception");
+            }
+        });
+    } catch (const std::exception &e) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "Could not start diagnostics worker: %s", e.what());
+        return false;
+    }
+    return true;
 }
 
-void AuboHardwareInterface::stopDiagWorker()
+bool AuboHardwareInterface::stopDiagWorker()
 {
     {
         std::lock_guard<std::mutex> lk(diag_mtx_);
@@ -618,35 +1087,194 @@ void AuboHardwareInterface::stopDiagWorker()
     }
     diag_cv_.notify_all();
     if (diag_worker_.joinable()) {
-        diag_worker_.join();
+        try {
+            diag_worker_.join();
+        } catch (const std::system_error &e) {
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "Could not join diagnostics worker: %s", e.what());
+            return false;
+        }
     }
+    return true;
 }
 
 void AuboHardwareInterface::diagWorkerLoop()
 {
+    // Sole writer of the telemetry sink, which openTelemetrySink() opened as
+    // <path>.partial with a header.  Drains two wait-free rings the RT thread
+    // produces into — periodic report-buffer indices and full-rate samples — and
+    // on a clean, complete stop atomically renames the partial to the requested
+    // path.
+    const std::string partial_path = telemetry_csv_path_ + ".partial";
+    std::size_t reported_sample_drops = 0;
+    std::size_t reported_report_drops = 0;
+    std::uint64_t last_written_seq = 0;
+    std::uint64_t rows_written = 0;
+
+    auto logger = [&]() {
+        return diag_node_ ? diag_node_->get_logger()
+                          : rclcpp::get_logger("AuboHardwareInterface");
+    };
+
+    // Latch a durable failure and stop writing.  Durability needs NOTHING new
+    // written to the (possibly full) filesystem: the trail is invalid simply
+    // because .partial is never renamed to the requested path at finalize, so
+    // the requested file never appears for an incomplete/failed capture.
+    auto fail_sink = [&](const char *reason) {
+        if (!telemetry_error_.exchange(true, std::memory_order_relaxed)) {
+            RCLCPP_ERROR(logger(),
+                         "ServoJ telemetry: %s; '%s' will NOT be finalized (data "
+                         "stays in '%s'). Control is unaffected.",
+                         reason, telemetry_csv_path_.c_str(),
+                         partial_path.c_str());
+        }
+        if (telemetry_csv_.is_open()) {
+            telemetry_csv_.close();
+        }
+    };
+
+    auto drain_samples = [&]() {
+        if (!telemetry_enabled_) {
+            return;
+        }
+        if (telemetry_csv_.is_open() &&
+            !telemetry_error_.load(std::memory_order_relaxed)) {
+            bool wrote = false;
+            sample_queue_.consume_all([&](const ServojSample &s) {
+                telemetry_csv_ << formatServojSampleRow(s) << '\n';
+                last_written_seq = s.seq;
+                ++rows_written;
+                wrote = true;
+            });
+            if (wrote) {
+                telemetry_csv_.flush();
+                if (!telemetry_csv_.good()) {
+                    fail_sink("CSV write/flush failed");
+                }
+            }
+        } else {
+            // Sink failed/closed: discard enqueued samples so the ring can't
+            // back up.
+            sample_queue_.consume_all([](const ServojSample &) {});
+        }
+
+        const std::size_t drops =
+            sample_dropped_.load(std::memory_order_relaxed);
+        if (drops != reported_sample_drops) {
+            // A dropped full-rate sample means the trail is incomplete — a
+            // completeness-sensitive trial must not be finalized (follow-up
+            // finding: trailing drops otherwise leave an apparently complete CSV).
+            fail_sink("full-rate samples were dropped (worker starved)");
+            RCLCPP_WARN(logger(),
+                        "ServoJ telemetry: %zu samples dropped (worker starved)",
+                        drops);
+            reported_sample_drops = drops;
+        }
+    };
+
+    auto drain_reports = [&]() {
+        ready_report_buffers_.consume_all([&](ReportBufferIndex index) {
+            if (diag_node_) {
+                // Percentile sort + string formatting happen HERE, off the RT
+                // thread (follow-up finding: no diagnostics load on the RT path).
+                const auto rep =
+                    ServoTimingStats::finalizeReport(report_buffers_[index]);
+                RCLCPP_INFO(diag_node_->get_logger(), "%s",
+                            ServoTimingStats::formatReport(rep).c_str());
+            }
+            if (!free_report_buffers_.push(index)) {
+                report_dropped_.fetch_add(1, std::memory_order_relaxed);
+                report_handoff_fault_.store(true, std::memory_order_release);
+                if (diag_node_) {
+                    RCLCPP_ERROR(diag_node_->get_logger(),
+                                 "Diagnostics free queue rejected a returned buffer");
+                }
+            }
+        });
+        const std::size_t rdrops =
+            report_dropped_.load(std::memory_order_relaxed);
+        if (rdrops != reported_report_drops && diag_node_) {
+            RCLCPP_WARN(diag_node_->get_logger(),
+                        "ServoJ diagnostics: %zu periodic reports dropped "
+                        "(worker stalled)",
+                        rdrops);
+            reported_report_drops = rdrops;
+        }
+    };
+
     for (;;) {
-        std::deque<ServoTimingStats::Report> batch;
+        bool stopping = false;
         {
             std::unique_lock<std::mutex> lk(diag_mtx_);
-            diag_cv_.wait(lk, [this] {
-                return diag_worker_stop_ || !diag_reports_.empty();
-            });
-            if (diag_worker_stop_ && diag_reports_.empty()) {
-                return;
-            }
-            batch.swap(diag_reports_);
+            // Periodic tick drives draining; the stop flag + cv give a prompt
+            // shutdown.  No per-report data crosses this mutex anymore, so the RT
+            // thread never contends on it.
+            diag_cv_.wait_for(lk, std::chrono::milliseconds(100),
+                              [this] { return diag_worker_stop_; });
+            stopping = diag_worker_stop_;
         }
-        // Formatting and the /rosout publish happen here, off the RT thread.
-        for (const auto &report : batch) {
-            if (diag_node_) {
-                RCLCPP_INFO(diag_node_->get_logger(), "%s",
-                            ServoTimingStats::formatReport(report).c_str());
-            }
+
+        drain_reports();
+        drain_samples();
+
+        if (telemetry_enabled_ &&
+            telemetry_error_.load(std::memory_order_relaxed)) {
+            RCLCPP_ERROR_THROTTLE(
+                logger(), steady_clock_, 5000,
+                "ServoJ telemetry invalidated earlier this run; '%s' will not be "
+                "finalized (data remains in '%s'). Control is unaffected.",
+                telemetry_csv_path_.c_str(), partial_path.c_str());
         }
+
+        if (stopping) {
+            drain_reports();
+            drain_samples(); // final flush of anything pushed during the wait
+            break;
+        }
+    }
+
+    if (!telemetry_enabled_) {
+        return;
+    }
+
+    // Finalize (follow-up findings 3/4): rename .partial -> the requested path
+    // ONLY if nothing failed and no samples were dropped, so the requested file
+    // existing is proof of a complete, valid trail.  A terminal footer records
+    // the last seq + row/drop counts for independent cross-checking.
+    const std::size_t total_drops =
+        sample_dropped_.load(std::memory_order_relaxed);
+    bool clean = !telemetry_error_.load(std::memory_order_relaxed) &&
+                 total_drops == 0 && telemetry_csv_.is_open();
+    if (telemetry_csv_.is_open()) {
+        telemetry_csv_ << "# end last_seq=" << last_written_seq
+                       << " rows=" << rows_written << " dropped=" << total_drops
+                       << " status=" << (clean ? "complete" : "incomplete")
+                       << '\n';
+        telemetry_csv_.flush();
+        if (!telemetry_csv_.good()) {
+            clean = false;
+        }
+        telemetry_csv_.close();
+        if (telemetry_csv_.fail()) { // flush/close error sets failbit/badbit
+            clean = false;
+        }
+    }
+
+    if (clean &&
+        std::rename(partial_path.c_str(), telemetry_csv_path_.c_str()) == 0) {
+        RCLCPP_INFO(logger(),
+                    "ServoJ telemetry finalized: %s (%llu rows, 0 drops)",
+                    telemetry_csv_path_.c_str(),
+                    static_cast<unsigned long long>(rows_written));
+    } else {
+        RCLCPP_ERROR(logger(),
+                     "ServoJ telemetry trail incomplete/failed; left as '%s' (not "
+                     "finalized to '%s').",
+                     partial_path.c_str(), telemetry_csv_path_.c_str());
     }
 }
 // 设置rtde输入
-void AuboHardwareInterface::setInput(RtdeClientPtr cli)
+bool AuboHardwareInterface::setInput(RtdeClientPtr cli)
 {
     // 接口调用: 发布
     // 组合设置输入
@@ -655,19 +1283,44 @@ void AuboHardwareInterface::setInput(RtdeClientPtr cli)
         { "input_bit_registers0_to_31", "input_bit_registers32_to_63",
           "input_bit_registers64_to_127", "input_int_registers_0" },
         1, 5);
+    if (topic5 != 5) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "RTDE input topic setup failed: expected channel 5, got %d",
+                     topic5);
+        return false;
+    }
 
     std::vector<int> value = { 0x00ff, 0x00, 0x00, 44 };
-    cli->publish(
-        5, [value](arcs::aubo_sdk::OutputBuilder &ro) { ro.push(value); });
+    const int publish5_rc = cli->publish(
+        topic5, [value](arcs::aubo_sdk::OutputBuilder &ro) { ro.push(value); });
+    if (publish5_rc != 0) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "RTDE input channel 5 publish failed with SDK code %d",
+                     publish5_rc);
+        return false;
+    }
 
     int topic6 = cli->setTopic(
         true, { "input_float_registers_0", "input_double_registers_1" }, 1, 6);
+    if (topic6 != 6) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "RTDE input topic setup failed: expected channel 6, got %d",
+                     topic6);
+        return false;
+    }
 
     std::vector<double> value2 = { 3.1, 4.1 };
-    cli->publish(
-        6, [value2](arcs::aubo_sdk::OutputBuilder &ro) { ro.push(value2); });
+    const int publish6_rc = cli->publish(
+        topic6, [value2](arcs::aubo_sdk::OutputBuilder &ro) { ro.push(value2); });
+    if (publish6_rc != 0) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "RTDE input channel 6 publish failed with SDK code %d",
+                     publish6_rc);
+        return false;
+    }
+    return true;
 }
-void AuboHardwareInterface::configSubscribe(RtdeClientPtr cli)
+bool AuboHardwareInterface::configSubscribe(RtdeClientPtr cli)
 {
     // 接口调用: 设置 topic1
     int topic1 = cli->setTopic(
@@ -675,8 +1328,14 @@ void AuboHardwareInterface::configSubscribe(RtdeClientPtr cli)
         { "R1_actual_q", "R1_actual_qd", "R1_robot_mode", "R1_safety_mode",
           "runtime_state", "line_number", "R1_actual_TCP_pose" },
         500, 0);
+    if (topic1 != 0) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "RTDE state topic setup failed: expected channel 0, got %d",
+                     topic1);
+        return false;
+    }
     // 接口调用: 订阅
-    cli->subscribe(topic1, [this](InputParser &parser) {
+    const int subscribe_rc = cli->subscribe(topic1, [this](InputParser &parser) {
         std::unique_lock<std::mutex> lck(rtde_mtx_);
         actual_q_ = parser.popVectorDouble();
         joint_velocity_ = parser.popVectorDouble();
@@ -686,6 +1345,13 @@ void AuboHardwareInterface::configSubscribe(RtdeClientPtr cli)
         line_ = parser.popInt32();
         actual_TCP_pose_ = parser.popVectorDouble();
     });
+    if (subscribe_rc != 0) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "RTDE state subscription failed with SDK code %d",
+                     subscribe_rc);
+        return false;
+    }
+    return true;
 }
 } // namespace aubo_driver
 
