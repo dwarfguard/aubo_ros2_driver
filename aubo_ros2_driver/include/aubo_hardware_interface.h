@@ -35,6 +35,7 @@
 
 // ServoJ timing diagnostics (Phase 2A instrumentation)
 #include "servo_timing_stats.h"
+#include "rtde_state_watchdog.h"
 
 #include <aubo_dashboard_msgs/msg/robot_mode.h>
 
@@ -133,6 +134,14 @@ private:
     std::vector<double> actual_qd_{ std::vector<double>(6, 0) };
     std::vector<double> target_q_{ std::vector<double>(6, 0) };
     std::vector<double> target_qd_{ std::vector<double>(6, 0) };
+
+    // RTDE publishes at 500 Hz. This source-age budget is configured through
+    // the hardware description and prevents ros2_control's cached read loop
+    // from presenting repeated old values as live joint feedback.
+    double rtde_state_max_age_{ 0.05 };
+    RtdeStateWatchdog rtde_state_watchdog_{ std::chrono::milliseconds(50) };
+    std::atomic<bool> rtde_state_monitoring_{ false };
+    std::atomic<bool> rtde_state_fault_latched_{ false };
 
     std::vector<double> actual_current_{ std::vector<double>(6, 0.1) };
     std::vector<double> actual_current_e{ std::vector<double>(6, 0) };

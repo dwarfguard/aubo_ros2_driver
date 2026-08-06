@@ -95,6 +95,15 @@ def generate_launch_description():
     )
     declared_arguments.append(
         DeclareLaunchArgument(
+            "rtde_state_max_age",
+            default_value="0.05",
+            description="Maximum age in seconds of the latest source RTDE "
+            "joint-state packet before the driver latches a hardware fault. "
+            "Allowed range: 0.005 to 0.100.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
             "initial_joint_controller",
             default_value="joint_trajectory_controller",
             description="Robot controller to start.",
@@ -117,6 +126,7 @@ def generate_launch_description():
     robot_ip = LaunchConfiguration("robot_ip")
     aubo_type = LaunchConfiguration("aubo_type")
     servoj_time = LaunchConfiguration("servoj_time")
+    rtde_state_max_age = LaunchConfiguration("rtde_state_max_age")
     initial_joint_controller = LaunchConfiguration("initial_joint_controller")
     launch_rviz = LaunchConfiguration("launch_rviz")
 
@@ -142,6 +152,9 @@ def generate_launch_description():
             " ",
             "servoj_time:=",
             servoj_time,
+            " ",
+            "rtde_state_max_age:=",
+            rtde_state_max_age,
             " ",
 
         ]

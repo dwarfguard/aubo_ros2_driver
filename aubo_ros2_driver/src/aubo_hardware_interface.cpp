@@ -43,6 +43,9 @@ AuboHardwareInterface::~AuboHardwareInterface()
 }
 bool AuboHardwareInterface::OnActive()
 {
+    rtde_state_monitoring_.store(false, std::memory_order_release);
+    rtde_state_fault_latched_.store(false, std::memory_order_release);
+    rtde_state_watchdog_.reset();
     const std::string robot_ip_ = info_.hardware_parameters["robot_ip"];
     rpc_client_ = std::make_shared<RpcClient>();
 
@@ -197,6 +200,57 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_init(
     report_window_cycles_ =
         static_cast<std::size_t>(std::lround(2.0 / servoj_time_));
 
+    rtde_state_max_age_ = 0.05;
+    auto rtde_age_it =
+        info_.hardware_parameters.find("rtde_state_max_age");
+    if (rtde_age_it != info_.hardware_parameters.end() &&
+        !rtde_age_it->second.empty()) {
+        const std::string &raw = rtde_age_it->second;
+        std::size_t consumed = 0;
+        double parsed = 0.0;
+        try {
+            parsed = std::stod(raw, &consumed);
+        } catch (const std::exception &e) {
+            RCLCPP_FATAL(
+                rclcpp::get_logger("AuboHardwareInterface"),
+                "Invalid rtde_state_max_age hardware parameter '%s': %s",
+                raw.c_str(), e.what());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        if (raw.find_first_not_of(" \t\r\n", consumed) != std::string::npos) {
+            RCLCPP_FATAL(
+                rclcpp::get_logger("AuboHardwareInterface"),
+                "rtde_state_max_age hardware parameter '%s' has trailing "
+                "characters after the number",
+                raw.c_str());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        if (!std::isfinite(parsed)) {
+            RCLCPP_FATAL(
+                rclcpp::get_logger("AuboHardwareInterface"),
+                "rtde_state_max_age hardware parameter '%s' is not finite",
+                raw.c_str());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        rtde_state_max_age_ = parsed;
+    } else {
+        RCLCPP_INFO(rclcpp::get_logger("AuboHardwareInterface"),
+                    "rtde_state_max_age hardware parameter not set; "
+                    "defaulting to %.3f s",
+                    rtde_state_max_age_);
+    }
+    if (rtde_state_max_age_ < 0.005 || rtde_state_max_age_ > 0.1) {
+        RCLCPP_FATAL(
+            rclcpp::get_logger("AuboHardwareInterface"),
+            "rtde_state_max_age %.3f s is outside the allowed range "
+            "[0.005, 0.100] s",
+            rtde_state_max_age_);
+        return hardware_interface::CallbackReturn::ERROR;
+    }
+    rtde_state_watchdog_.setMaxAge(
+        std::chrono::duration_cast<RtdeStateWatchdog::Clock::duration>(
+            std::chrono::duration<double>(rtde_state_max_age_)));
+
     // Full-rate ServoJ telemetry sink (finding 2.1): opt-in, off by default.
     // Prefer an explicit `servoj_telemetry_csv` hardware parameter; otherwise
     // fall back to the AUBO_SERVOJ_TELEMETRY_CSV environment variable so the
@@ -293,6 +347,14 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_activate(
         readActualQ();
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
+        if (!rtde_state_watchdog_.isFresh()) {
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "No fresh RTDE joint-state packet during activation");
+            abortActivation();
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        rtde_state_monitoring_.store(true, std::memory_order_release);
+
         if (!initialized_) {
             //获取初始状态
             aubo_position_commands_ = actual_q_copy_;
@@ -317,6 +379,7 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_activate(
 hardware_interface::CallbackReturn AuboHardwareInterface::on_deactivate(
     const rclcpp_lifecycle::State & /*previous_state*/)
 {
+    rtde_state_monitoring_.store(false, std::memory_order_release);
     // Prevent new writes and wait for an already-running SDK call/sample push to
     // finish before stopping the sole telemetry consumer or resetting clients.
     setWritesEnabled(false);
@@ -440,6 +503,22 @@ AuboHardwareInterface::perform_command_mode_switch(
 hardware_interface::return_type AuboHardwareInterface::read(
     const rclcpp::Time &time, const rclcpp::Duration &period)
 {
+    if (rtde_state_monitoring_.load(std::memory_order_acquire) &&
+        (rtde_state_fault_latched_.load(std::memory_order_acquire) ||
+         !rtde_state_watchdog_.isFresh())) {
+        rtde_state_fault_latched_.store(true, std::memory_order_release);
+        setWritesEnabled(false);
+        joint_velocity_copy_.fill(
+            std::numeric_limits<double>::quiet_NaN());
+        RCLCPP_ERROR_THROTTLE(
+            diag_node_ ? diag_node_->get_logger()
+                       : rclcpp::get_logger("AuboHardwareInterface"),
+            steady_clock_, 1000,
+            "RTDE joint-state feedback is stale; latching a hardware fault, "
+            "invalidating velocity feedback, and refusing further ServoJ "
+            "writes until the driver is restarted");
+        return hardware_interface::return_type::ERROR;
+    }
     readActualQ();
     if (!initialized_) {
         //获取初始状态
@@ -452,6 +531,9 @@ hardware_interface::return_type AuboHardwareInterface::read(
 hardware_interface::return_type AuboHardwareInterface::write(
     const rclcpp::Time &time, const rclcpp::Duration &period)
 {
+    if (rtde_state_fault_latched_.load(std::memory_order_acquire)) {
+        return hardware_interface::return_type::ERROR;
+    }
     if (!tryEnterWrite()) {
         return hardware_interface::return_type::OK;
     }
@@ -871,6 +953,7 @@ bool AuboHardwareInterface::openTelemetrySink()
 
 void AuboHardwareInterface::abortActivation()
 {
+    rtde_state_monitoring_.store(false, std::memory_order_release);
     setWritesEnabled(false);
     waitForWritesToFinish();
     telemetry_error_.store(true, std::memory_order_relaxed);
@@ -903,6 +986,8 @@ void AuboHardwareInterface::abortActivation()
 
 bool AuboHardwareInterface::cleanupRobotConnection()
 {
+    rtde_state_monitoring_.store(false, std::memory_order_release);
+    rtde_state_watchdog_.reset();
     bool clean = true;
     if (rtde_client_) {
         try {
@@ -1344,6 +1429,7 @@ bool AuboHardwareInterface::configSubscribe(RtdeClientPtr cli)
         runtime_state_ = parser.popRuntimeState();
         line_ = parser.popInt32();
         actual_TCP_pose_ = parser.popVectorDouble();
+        rtde_state_watchdog_.markSample();
     });
     if (subscribe_rc != 0) {
         RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),

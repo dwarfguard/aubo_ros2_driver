@@ -154,7 +154,8 @@ if(BUILD_TESTING)
   target_include_directories(test_servo_timing_stats PRIVATE
     include
     ${Boost_INCLUDE_DIRS})
+  ament_add_gtest(test_rtde_state_watchdog test/test_rtde_state_watchdog.cpp)
+  target_include_directories(test_rtde_state_watchdog PRIVATE include)
 endif()
 
 ament_package()
-
