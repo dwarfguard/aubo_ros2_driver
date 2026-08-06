@@ -143,7 +143,7 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_init(
     // is rejected before any streaming begins (remediation plan Phase 2:
     // "reject an obvious configuration mismatch rather than silently using
     // 0.01 s with a 5 ms target loop").
-    servoj_time_ = 0.005; // default matches the 200 Hz control loop
+    servoj_time_ = 0.008; // default matches the 125 Hz control loop
     auto servoj_time_it = info_.hardware_parameters.find("servoj_time");
     if (servoj_time_it != info_.hardware_parameters.end() &&
         !servoj_time_it->second.empty()) {

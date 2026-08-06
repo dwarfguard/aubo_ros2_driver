@@ -1,3 +1,11 @@
+# ============================================================================
+# DISQUALIFIED — DO NOT USE for hardware.
+# The 200 Hz control loop paired with ServoJ t=0.005 s produced ~20% queue-full
+# drops in stationary hardware evidence and is not a usable painting profile.
+# The default is now aubo_controllers_125hz.yaml (125 Hz) with servoj_time:=0.008.
+# This file is retained only for historical diagnostics; it is no longer a
+# launch default. See src/RobRoss/docs/hardware_run_guide.md.
+# ============================================================================
 controller_manager:
   ros__parameters:
     update_rate: 200  # Hz  250

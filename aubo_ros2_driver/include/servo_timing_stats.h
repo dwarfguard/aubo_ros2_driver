@@ -200,7 +200,7 @@ public:
     };
 
     explicit ServoTimingStats(std::size_t window_capacity = 2048,
-                              double nominal_period_s = 0.005,
+                              double nominal_period_s = 0.008,
                               double late_factor = 1.25)
         : periods_(clampCap(window_capacity)),
           rpc_(clampCap(window_capacity)),

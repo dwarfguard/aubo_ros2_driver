@@ -149,8 +149,8 @@ private:
     // --- ServoJ timing (Phase 2A) --------------------------------------------
     // ServoJ interpolation time `t`, parsed from the `servoj_time` hardware
     // parameter in on_init().  Passed to servoJoint() and used as the reference
-    // for the timing-mismatch guard.  Default matches the 200 Hz control loop.
-    double servoj_time_{ 0.005 };
+    // for the timing-mismatch guard.  Default matches the 125 Hz control loop.
+    double servoj_time_{ 0.008 };
 
     // Fixed ServoJ parameters.  Named constexpr so they are reviewable but NOT
     // tuned this phase (remediation plan section 4 forbids touching lookahead /
@@ -175,7 +175,7 @@ private:
 
     // Timing/return-code accumulator; reported ~every report_window_cycles_.
     ServoTimingStats timing_stats_{ 2048 };
-    std::size_t report_window_cycles_{ 400 }; // ~2 s at servoj_time_ = 5 ms
+    std::size_t report_window_cycles_{ 250 }; // ~2 s at servoj_time_ = 8 ms
 
     // Timing-mismatch guard state.
     int mismatch_streak_{ 0 };

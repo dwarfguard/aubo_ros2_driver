@@ -33,8 +33,9 @@ def generate_launch_description():
     declared_arguments.append(
         DeclareLaunchArgument(
             "controllers_file",
-            default_value="aubo_controllers.yaml",
-            description="YAML file with the controllers configuration.",
+            default_value="aubo_controllers_125hz.yaml",
+            description="YAML file with the controllers configuration. Defaults to the "
+            "125 Hz profile; aubo_controllers.yaml (200 Hz) is disqualified.",
         )
     )
     declared_arguments.append(
@@ -85,10 +86,11 @@ def generate_launch_description():
     declared_arguments.append(
         DeclareLaunchArgument(
             "servoj_time",
-            default_value="0.005",
+            default_value="0.008",
             description="ServoJ interpolation time t (s). Must match the "
-            "controllers_file update period (1 / update_rate): 0.005 for the "
-            "200 Hz profile, 0.008 for aubo_controllers_125hz.yaml.",
+            "controllers_file update period (1 / update_rate). Defaults to 0.008 "
+            "for the 125 Hz aubo_controllers_125hz.yaml profile. The 0.005 / "
+            "200 Hz pair is disqualified (queue-full drops in hardware).",
         )
     )
     declared_arguments.append(
