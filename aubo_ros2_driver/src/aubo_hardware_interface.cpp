@@ -79,9 +79,9 @@ bool AuboHardwareInterface::OnActive()
         return false;
     }
     int topic = rtde_client_->setTopic(false, { "R1_message" }, 200, 0);
-    if (topic != 0) {
+    if (topic < 0 || topic > 99) {
         RCLCPP_ERROR(logger,
-                     "RTDE message topic setup failed: expected channel 0, got %d",
+                     "RTD topic setup returned invalid channel %d",
                      topic);
         return false;
     }
@@ -1283,9 +1283,9 @@ bool AuboHardwareInterface::setInput(RtdeClientPtr cli)
         { "input_bit_registers0_to_31", "input_bit_registers32_to_63",
           "input_bit_registers64_to_127", "input_int_registers_0" },
         1, 5);
-    if (topic5 != 5) {
+    if (topic5 < 0 || topic5 > 99) {
         RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
-                     "RTDE input topic setup failed: expected channel 5, got %d",
+                     "RTD topic setup returned invalid channel %d",
                      topic5);
         return false;
     }
@@ -1302,9 +1302,9 @@ bool AuboHardwareInterface::setInput(RtdeClientPtr cli)
 
     int topic6 = cli->setTopic(
         true, { "input_float_registers_0", "input_double_registers_1" }, 1, 6);
-    if (topic6 != 6) {
+    if (topic6 < 0 || topic6 > 99) {
         RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
-                     "RTDE input topic setup failed: expected channel 6, got %d",
+                     "RTD topic setup returned invalid channel %d",
                      topic6);
         return false;
     }
@@ -1327,10 +1327,10 @@ bool AuboHardwareInterface::configSubscribe(RtdeClientPtr cli)
         false,
         { "R1_actual_q", "R1_actual_qd", "R1_robot_mode", "R1_safety_mode",
           "runtime_state", "line_number", "R1_actual_TCP_pose" },
-        500, 0);
-    if (topic1 != 0) {
+        500, 1);
+    if (topic1 < 0 || topic1 >99) {
         RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
-                     "RTDE state topic setup failed: expected channel 0, got %d",
+                     "RTD topic setup returned invalid channel %d",
                      topic1);
         return false;
     }
