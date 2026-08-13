@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <sstream>
 namespace aubo_driver {
 
 namespace {
@@ -22,6 +23,24 @@ public:
 private:
     std::atomic<std::uint64_t> &state_;
 };
+
+class InFlightCallbackGuard
+{
+public:
+    explicit InFlightCallbackGuard(std::shared_ptr<RtdeCallbackContext> context)
+        : context_(std::move(context))
+    {
+    }
+    ~InFlightCallbackGuard()
+    {
+        std::lock_guard<std::mutex> lock(context_->mutex);
+        --context_->in_flight;
+        context_->cv.notify_all();
+    }
+
+private:
+    std::shared_ptr<RtdeCallbackContext> context_;
+};
 } // namespace
 
 AuboHardwareInterface::~AuboHardwareInterface()
@@ -33,6 +52,7 @@ AuboHardwareInterface::~AuboHardwareInterface()
             stopServoMode();
         }
         stopDiagWorker();
+        stopHealthWorker();
     } catch (...) {
         // Destructors must not propagate failures from vendor or thread APIs.
     }
@@ -44,8 +64,33 @@ AuboHardwareInterface::~AuboHardwareInterface()
 bool AuboHardwareInterface::OnActive()
 {
     rtde_state_monitoring_.store(false, std::memory_order_release);
-    rtde_state_fault_latched_.store(false, std::memory_order_release);
+    if (driver_fault_.load(std::memory_order_acquire) != DriverFault::None) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "Driver fault remains latched; restart the process before "
+                     "reactivating hardware");
+        return false;
+    }
+    driver_health_state_.store(DriverHealthState::Starting,
+                               std::memory_order_release);
+    activation_sequence_.fetch_add(1, std::memory_order_relaxed);
+    requestHealthPublish();
     rtde_state_watchdog_.reset();
+    // Never reuse callback admission across activations: a delayed callback
+    // owned by an old SDK client must remain permanently disabled.
+    rtde_callback_context_ = std::make_shared<RtdeCallbackContext>();
+    {
+        std::lock_guard<std::mutex> lock(rtde_callback_context_->mutex);
+        rtde_callback_context_->hardware = this;
+        rtde_callback_context_->enabled = true;
+    }
+    rtde_source_sequence_.store(0, std::memory_order_release);
+    rtde_valid_sample_time_ns_.store(
+        std::numeric_limits<std::int64_t>::min(), std::memory_order_release);
+    rtde_max_source_age_ns_.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(rtde_stats_mtx_);
+        rtde_delivery_stats_.reset();
+    }
     const std::string robot_ip_ = info_.hardware_parameters["robot_ip"];
     rpc_client_ = std::make_shared<RpcClient>();
 
@@ -251,6 +296,36 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_init(
         std::chrono::duration_cast<RtdeStateWatchdog::Clock::duration>(
             std::chrono::duration<double>(rtde_state_max_age_)));
 
+    rtde_state_rate_ = 200;
+    auto rtde_rate_it = info_.hardware_parameters.find("rtde_state_rate");
+    if (rtde_rate_it != info_.hardware_parameters.end() &&
+        !rtde_rate_it->second.empty()) {
+        const std::string &raw = rtde_rate_it->second;
+        std::size_t consumed = 0;
+        try {
+            rtde_state_rate_ = std::stoi(raw, &consumed);
+        } catch (const std::exception &e) {
+            RCLCPP_FATAL(rclcpp::get_logger("AuboHardwareInterface"),
+                         "Invalid rtde_state_rate hardware parameter '%s': %s",
+                         raw.c_str(), e.what());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        if (raw.find_first_not_of(" \t\r\n", consumed) != std::string::npos) {
+            RCLCPP_FATAL(rclcpp::get_logger("AuboHardwareInterface"),
+                         "rtde_state_rate hardware parameter '%s' has trailing "
+                         "characters after the number",
+                         raw.c_str());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+    }
+    if (rtde_state_rate_ < 1 || rtde_state_rate_ > 500) {
+        RCLCPP_FATAL(rclcpp::get_logger("AuboHardwareInterface"),
+                     "rtde_state_rate %d Hz is outside the allowed range "
+                     "[1, 500] Hz",
+                     rtde_state_rate_);
+        return hardware_interface::CallbackReturn::ERROR;
+    }
+
     // Full-rate ServoJ telemetry sink (finding 2.1): opt-in, off by default.
     // Prefer an explicit `servoj_telemetry_csv` hardware parameter; otherwise
     // fall back to the AUBO_SERVOJ_TELEMETRY_CSV environment variable so the
@@ -323,6 +398,16 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_activate(
         opts.start_parameter_event_publisher(false);
         diag_node_ = std::make_shared<rclcpp::Node>("aubo_servoj_diag", opts);
     }
+    if (!driver_health_pub_) {
+        auto qos = rclcpp::QoS(rclcpp::KeepLast(1));
+        qos.reliable().transient_local();
+        driver_health_pub_ =
+            diag_node_->create_publisher<aubo_msgs::msg::DriverHealth>(
+                "/aubo_driver/health", qos);
+    }
+    if (!startHealthWorker()) {
+        return hardware_interface::CallbackReturn::ERROR;
+    }
     RCLCPP_INFO(
         diag_node_->get_logger(),
         "servoj_config t=%.4f a=%.3f v=%.3f lookahead=%.3f gain=%d window=%zu",
@@ -334,10 +419,12 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_activate(
         // abortActivation() handles failures before or after worker ownership of
         // the stream, including std::thread construction failure.
         if (!openTelemetrySink() || !startDiagWorker()) {
+            latchDriverFault(DriverFault::Startup);
             abortActivation();
             return hardware_interface::CallbackReturn::ERROR;
         }
         if (!OnActive()) {
+            latchDriverFault(DriverFault::Startup);
             RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
                          "Robot bring-up failed; aborting activation.");
             abortActivation();
@@ -347,13 +434,39 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_activate(
         readActualQ();
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-        if (!rtde_state_watchdog_.isFresh()) {
+        const auto activation_now = RtdeStateWatchdog::Clock::now();
+        const auto activation_now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                activation_now.time_since_epoch())
+                .count();
+        const std::int64_t activation_sample_ns =
+            rtde_valid_sample_time_ns_.load(std::memory_order_acquire);
+        if (activation_sample_ns == std::numeric_limits<std::int64_t>::min() ||
+            activation_now_ns < activation_sample_ns ||
+            static_cast<double>(activation_now_ns - activation_sample_ns) /
+                    1.0e9 >
+                rtde_state_max_age_) {
             RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
                          "No fresh RTDE joint-state packet during activation");
+            latchDriverFault(DriverFault::RtdeStale);
             abortActivation();
             return hardware_interface::CallbackReturn::ERROR;
         }
         rtde_state_monitoring_.store(true, std::memory_order_release);
+        {
+            std::unique_lock<std::shared_mutex> motion_gate(motion_gate_mutex_);
+            if (driver_fault_.load(std::memory_order_acquire) !=
+                DriverFault::None) {
+                RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                             "Driver faulted during activation");
+                motion_gate.unlock();
+                abortActivation();
+                return hardware_interface::CallbackReturn::ERROR;
+            }
+            driver_health_state_.store(DriverHealthState::Ready,
+                                       std::memory_order_release);
+        }
+        requestHealthPublish();
 
         if (!initialized_) {
             //获取初始状态
@@ -361,12 +474,14 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_activate(
             initialized_ = true;
         }
     } catch (const std::exception &e) {
+        latchDriverFault(DriverFault::Startup);
         RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
                      "Exception during robot bring-up: %s; aborting activation.",
                      e.what());
         abortActivation();
         return hardware_interface::CallbackReturn::ERROR;
     } catch (...) {
+        latchDriverFault(DriverFault::Startup);
         RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
                      "Unknown exception during robot bring-up; aborting activation.");
         abortActivation();
@@ -388,6 +503,11 @@ hardware_interface::CallbackReturn AuboHardwareInterface::on_deactivate(
                      "Timed out waiting for the active ServoJ write to finish");
         return hardware_interface::CallbackReturn::ERROR;
     }
+    if (driver_fault_.load(std::memory_order_acquire) == DriverFault::None) {
+        driver_health_state_.store(DriverHealthState::Inactive,
+                                   std::memory_order_release);
+    }
+    requestHealthPublish();
     try {
         if (servo_mode_start_ && stopServoMode() != 0) {
             RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
@@ -478,6 +598,13 @@ AuboHardwareInterface::perform_command_mode_switch(
     }
 
     if (starts_position) {
+        std::unique_lock<std::shared_mutex> motion_gate(motion_gate_mutex_);
+        if (driver_fault_.load(std::memory_order_acquire) != DriverFault::None) {
+            RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                         "Refusing position controller activation while driver "
+                         "health is faulted");
+            return hardware_interface::return_type::ERROR;
+        }
         auto robot = rpc_client_->getRobotInterface(robot_name_);
         if (robot->getRobotManage()->isFreedriveEnabled()) {
             RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
@@ -492,6 +619,10 @@ AuboHardwareInterface::perform_command_mode_switch(
                          "Failed to acquire Aubo servo mode");
             return hardware_interface::return_type::ERROR;
         }
+        if (driver_fault_.load(std::memory_order_acquire) != DriverFault::None) {
+            stopServoMode();
+            return hardware_interface::return_type::ERROR;
+        }
         setWritesEnabled(true);
         RCLCPP_INFO(rclcpp::get_logger("AuboHardwareInterface"),
                     "Position controller acquired servo mode at the measured joint pose");
@@ -503,23 +634,51 @@ AuboHardwareInterface::perform_command_mode_switch(
 hardware_interface::return_type AuboHardwareInterface::read(
     const rclcpp::Time &time, const rclcpp::Duration &period)
 {
+    const auto now = RtdeStateWatchdog::Clock::now();
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            now.time_since_epoch())
+                            .count();
+    const std::int64_t valid_sample_ns =
+        rtde_valid_sample_time_ns_.load(std::memory_order_acquire);
+    const bool has_source_sample = valid_sample_ns !=
+        std::numeric_limits<std::int64_t>::min();
+    const std::int64_t source_age_ns =
+        has_source_sample ? now_ns - valid_sample_ns
+                          : std::numeric_limits<std::int64_t>::max();
+    if (has_source_sample && source_age_ns >= 0) {
+        const auto age_ns = source_age_ns;
+        std::int64_t previous = rtde_max_source_age_ns_.load(
+            std::memory_order_relaxed);
+        while (age_ns > previous &&
+               !rtde_max_source_age_ns_.compare_exchange_weak(
+                   previous, age_ns, std::memory_order_relaxed)) {
+        }
+    }
     if (rtde_state_monitoring_.load(std::memory_order_acquire) &&
-        (rtde_state_fault_latched_.load(std::memory_order_acquire) ||
-         !rtde_state_watchdog_.isFresh())) {
-        rtde_state_fault_latched_.store(true, std::memory_order_release);
-        setWritesEnabled(false);
+        (!has_source_sample || source_age_ns < 0 ||
+         static_cast<double>(source_age_ns) / 1.0e9 >
+             rtde_state_max_age_)) {
+        latchDriverFault(DriverFault::RtdeStale);
+    }
+    if (driver_fault_.load(std::memory_order_acquire) != DriverFault::None) {
         joint_velocity_copy_.fill(
             std::numeric_limits<double>::quiet_NaN());
         RCLCPP_ERROR_THROTTLE(
             diag_node_ ? diag_node_->get_logger()
                        : rclcpp::get_logger("AuboHardwareInterface"),
             steady_clock_, 1000,
-            "RTDE joint-state feedback is stale; latching a hardware fault, "
-            "invalidating velocity feedback, and refusing further ServoJ "
-            "writes until the driver is restarted");
+            "Driver health is faulted (%s); invalidating velocity feedback "
+            "and refusing hardware reads and ServoJ writes until process "
+            "restart",
+            driverFaultReason(driver_fault_.load(std::memory_order_acquire)));
         return hardware_interface::return_type::ERROR;
     }
     readActualQ();
+    if (driver_fault_.load(std::memory_order_acquire) != DriverFault::None) {
+        joint_velocity_copy_.fill(
+            std::numeric_limits<double>::quiet_NaN());
+        return hardware_interface::return_type::ERROR;
+    }
     if (!initialized_) {
         //获取初始状态
         aubo_position_commands_ = actual_q_copy_;
@@ -531,15 +690,19 @@ hardware_interface::return_type AuboHardwareInterface::read(
 hardware_interface::return_type AuboHardwareInterface::write(
     const rclcpp::Time &time, const rclcpp::Duration &period)
 {
-    if (rtde_state_fault_latched_.load(std::memory_order_acquire)) {
+    if (driver_fault_.load(std::memory_order_acquire) != DriverFault::None) {
         return hardware_interface::return_type::ERROR;
     }
     if (!tryEnterWrite()) {
         return hardware_interface::return_type::OK;
     }
     InFlightWriteGuard write_guard(write_state_);
+    if (driver_fault_.load(std::memory_order_acquire) != DriverFault::None) {
+        return hardware_interface::return_type::ERROR;
+    }
 
     if (timing_fault_latched_) {
+        latchDriverFault(DriverFault::ServojTiming);
         RCLCPP_ERROR_THROTTLE(
             diag_node_ ? diag_node_->get_logger()
                        : rclcpp::get_logger("AuboHardwareInterface"),
@@ -549,6 +712,7 @@ hardware_interface::return_type AuboHardwareInterface::write(
         return hardware_interface::return_type::ERROR;
     }
     if (report_handoff_fault_.load(std::memory_order_acquire)) {
+        latchDriverFault(DriverFault::DiagnosticsHandoff);
         RCLCPP_ERROR_THROTTLE(
             diag_node_ ? diag_node_->get_logger()
                        : rclcpp::get_logger("AuboHardwareInterface"),
@@ -557,13 +721,19 @@ hardware_interface::return_type AuboHardwareInterface::write(
         return hardware_interface::return_type::ERROR;
     }
 
-    if (robot_mode_ == RobotModeType::Running && (safety_mode_ ==
-        SafetyModeType::Normal || safety_mode_ == SafetyModeType::ReducedMode)) {
+    if (robot_mode_copy_ == RobotModeType::Running && (safety_mode_copy_ ==
+        SafetyModeType::Normal ||
+        safety_mode_copy_ == SafetyModeType::ReducedMode)) {
         ServojCallResult res;
         // Servoj() no longer throws — it flags res.servoj_exception instead, so
         // every cycle (including a failed one) is represented.  This catch is
         // belt-and-braces for anything outside that contract.
         try {
+            std::shared_lock<std::shared_mutex> motion_gate(motion_gate_mutex_);
+            if (driver_fault_.load(std::memory_order_acquire) !=
+                DriverFault::None) {
+                return hardware_interface::return_type::ERROR;
+            }
             res = Servoj(aubo_position_commands_);
         } catch (const std::exception &e) {
             res.servoj_exception = true;
@@ -615,6 +785,7 @@ hardware_interface::return_type AuboHardwareInterface::write(
                 if (++queue_full_drop_streak_ >
                     static_cast<int>(report_window_cycles_)) {
                     timing_fault_latched_ = true;
+                    latchDriverFault(DriverFault::ServojQueueFull);
                     RCLCPP_ERROR(
                         diag_node_ ? diag_node_->get_logger()
                                    : rclcpp::get_logger("AuboHardwareInterface"),
@@ -634,8 +805,14 @@ hardware_interface::return_type AuboHardwareInterface::write(
                                      1000, "servoj_rc code=%d retries=%d",
                                      res.return_code, res.queue_full_retries);
             }
+            if (res.return_code != 0 && res.return_code != 2) {
+                latchDriverFault(DriverFault::ServojReturnCode);
+                return hardware_interface::return_type::ERROR;
+            }
         } else {
             timing_stats_.recordException(period.seconds());
+            latchDriverFault(DriverFault::ServojException);
+            return hardware_interface::return_type::ERROR;
         }
 
         // Timing-mismatch guard (two tiers).  Compare the recent measured
@@ -662,6 +839,7 @@ hardware_interface::return_type AuboHardwareInterface::write(
             }
             if (mismatch_streak_ > static_cast<int>(report_window_cycles_)) {
                 timing_fault_latched_ = true;
+                latchDriverFault(DriverFault::ServojTiming);
                 RCLCPP_ERROR(
                     diag_node_ ? diag_node_->get_logger()
                                : rclcpp::get_logger("AuboHardwareInterface"),
@@ -687,17 +865,19 @@ hardware_interface::return_type AuboHardwareInterface::write(
                 if (!ready_report_buffers_.push(index)) {
                     report_dropped_.fetch_add(1, std::memory_order_relaxed);
                     report_handoff_fault_.store(true, std::memory_order_release);
+                    latchDriverFault(DriverFault::DiagnosticsHandoff);
                     return hardware_interface::return_type::ERROR;
                 }
             }
         }
     }else{
+        latchDriverFault(DriverFault::RobotMode);
         // 机器人状态异常
         RCLCPP_WARN_STREAM(
             rclcpp::get_logger("AuboHardwareInterface"),
             "Robot not in valid state for motion command. Plz check&fix robot status firstly then restart driver"
-            << "robot_mode_: " << static_cast<int>(robot_mode_)
-            << ", safety_mode_: " << static_cast<int>(safety_mode_));
+            << "robot_mode_: " << static_cast<int>(robot_mode_copy_)
+            << ", safety_mode_: " << static_cast<int>(safety_mode_copy_));
 
         return hardware_interface::return_type::ERROR;
     }
@@ -727,6 +907,8 @@ void AuboHardwareInterface::readActualQ()
         joint_velocity_copy_[3] = joint_velocity_[3];
         joint_velocity_copy_[4] = joint_velocity_[4];
         joint_velocity_copy_[5] = joint_velocity_[5];
+        robot_mode_copy_ = robot_mode_;
+        safety_mode_copy_ = safety_mode_;
     }
 }
 // 设置rtde输入
@@ -955,6 +1137,11 @@ void AuboHardwareInterface::abortActivation()
 {
     rtde_state_monitoring_.store(false, std::memory_order_release);
     setWritesEnabled(false);
+    if (driver_fault_.load(std::memory_order_acquire) == DriverFault::None) {
+        driver_health_state_.store(DriverHealthState::Inactive,
+                                   std::memory_order_release);
+    }
+    requestHealthPublish();
     waitForWritesToFinish();
     telemetry_error_.store(true, std::memory_order_relaxed);
     try {
@@ -990,9 +1177,35 @@ bool AuboHardwareInterface::cleanupRobotConnection()
     rtde_state_watchdog_.reset();
     bool clean = true;
     if (rtde_client_) {
+        auto rtde = std::move(rtde_client_);
+        const auto callback_context = rtde_callback_context_;
+        {
+            std::lock_guard<std::mutex> lock(callback_context->mutex);
+            callback_context->enabled = false;
+            callback_context->hardware = nullptr;
+        }
+        for (const int topic : { rtde_state_topic_ }) {
+            if (topic >= 0) {
+                try {
+                    if (rtde->removeTopic(false, topic) != 0) {
+                        clean = false;
+                    }
+                } catch (...) {
+                    clean = false;
+                }
+            }
+        }
+        rtde_state_topic_ = -1;
+        {
+            std::unique_lock<std::mutex> lock(callback_context->mutex);
+            callback_context->cv.wait(
+                lock, [&callback_context]() {
+                    return callback_context->in_flight == 0;
+                });
+        }
         try {
-            if (rtde_client_->hasLogined()) {
-                const int rc = rtde_client_->logout();
+            if (rtde->hasLogined()) {
+                const int rc = rtde->logout();
                 if (rc != 0) {
                     clean = false;
                     RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
@@ -1009,8 +1222,8 @@ bool AuboHardwareInterface::cleanupRobotConnection()
                          "RTDE logout failed with an unknown exception");
         }
         try {
-            if (rtde_client_->hasConnected()) {
-                const int rc = rtde_client_->disconnect();
+            if (rtde->hasConnected()) {
+                const int rc = rtde->disconnect();
                 if (rc != 0) {
                     clean = false;
                     RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
@@ -1026,7 +1239,6 @@ bool AuboHardwareInterface::cleanupRobotConnection()
             RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
                          "RTDE disconnect failed with an unknown exception");
         }
-        rtde_client_.reset();
     }
     if (rpc_client_) {
         try {
@@ -1110,6 +1322,222 @@ bool AuboHardwareInterface::waitForWritesToFinish()
     return (write_state_.load(std::memory_order_acquire) & kWriteCountMask) == 0;
 }
 
+const char *AuboHardwareInterface::driverFaultReason(DriverFault fault)
+{
+    switch (fault) {
+    case DriverFault::None:
+        return "none";
+    case DriverFault::RtdeStale:
+        return "RTDE valid joint state became stale";
+    case DriverFault::RtdeMalformedPosition:
+        return "RTDE position vector is malformed or non-finite";
+    case DriverFault::RtdeMalformedVelocity:
+        return "RTDE velocity vector is malformed or non-finite";
+    case DriverFault::RtdeParserException:
+        return "RTDE state callback parser exception";
+    case DriverFault::ServojTiming:
+        return "ServoJ timing mismatch";
+    case DriverFault::ServojQueueFull:
+        return "ServoJ queue remained full";
+    case DriverFault::DiagnosticsHandoff:
+        return "ServoJ diagnostics handoff failed";
+    case DriverFault::RobotMode:
+        return "robot or safety mode does not permit motion";
+    case DriverFault::ServojException:
+        return "ServoJ SDK call threw an exception";
+    case DriverFault::ServojReturnCode:
+        return "ServoJ SDK call returned a non-OK code";
+    case DriverFault::Startup:
+        return "driver activation or robot connection failed";
+    }
+    return "unknown driver fault";
+}
+
+void AuboHardwareInterface::latchDriverFault(DriverFault fault)
+{
+    setWritesEnabled(false);
+    DriverFault expected = DriverFault::None;
+    if (!driver_fault_.compare_exchange_strong(
+            expected, fault, std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        return;
+    }
+    // Publish the fault before waiting for the motion gate. A concurrent
+    // controller activation holds this gate and checks driver_fault_ before it
+    // enables writes, so it must observe this first-fault latch.
+    std::unique_lock<std::shared_mutex> motion_gate(motion_gate_mutex_);
+    setWritesEnabled(false);
+    std::lock_guard<std::mutex> rtde_lock(rtde_mtx_);
+    {
+        std::lock_guard<std::mutex> stats_lock(rtde_stats_mtx_);
+        rtde_fault_snapshot_ = rtde_delivery_stats_.rawSnapshot();
+    }
+
+    driver_health_state_.store(DriverHealthState::Faulted,
+                               std::memory_order_release);
+    motion_gate.unlock();
+    RCLCPP_ERROR(diag_node_ ? diag_node_->get_logger()
+                            : rclcpp::get_logger("AuboHardwareInterface"),
+                 "Driver health fault latched: %s; writes disabled until "
+                 "process restart",
+                 driverFaultReason(fault));
+    if (rtde_fault_snapshot_.valid_sample_age !=
+        RtdeDeliveryStats::kUnavailableAge) {
+        const auto age_ns = rtde_fault_snapshot_.valid_sample_age.count();
+        std::int64_t previous = rtde_max_source_age_ns_.load(
+            std::memory_order_relaxed);
+        while (age_ns > previous &&
+               !rtde_max_source_age_ns_.compare_exchange_weak(
+                   previous, age_ns, std::memory_order_relaxed)) {
+        }
+    }
+    rtde_fault_snapshot_pending_.store(true, std::memory_order_release);
+    requestHealthPublish();
+}
+
+void AuboHardwareInterface::publishDriverHealth()
+{
+    if (!driver_health_pub_) {
+        return;
+    }
+
+    RtdeDeliveryStats::Snapshot stats;
+    {
+        std::lock_guard<std::mutex> lock(rtde_stats_mtx_);
+        stats = rtde_delivery_stats_.rawSnapshot();
+    }
+    stats = RtdeDeliveryStats::finalizeSnapshot(std::move(stats));
+    const auto seconds = [](RtdeDeliveryStats::Duration duration) {
+        return duration == RtdeDeliveryStats::kUnavailableAge
+                   ? std::numeric_limits<double>::infinity()
+                   : std::chrono::duration<double>(duration).count();
+    };
+    const auto milliseconds = [](RtdeDeliveryStats::Duration duration) {
+        return std::chrono::duration<double, std::milli>(duration).count();
+    };
+
+    aubo_msgs::msg::DriverHealth message;
+    message.stamp = diag_node_->now();
+    message.status_sequence = driver_health_status_sequence_.fetch_add(
+        1, std::memory_order_relaxed);
+    message.activation_sequence =
+        activation_sequence_.load(std::memory_order_acquire);
+    const DriverFault fault = driver_fault_.load(std::memory_order_acquire);
+    message.state = static_cast<std::uint8_t>(
+        fault == DriverFault::None
+            ? driver_health_state_.load(std::memory_order_acquire)
+            : DriverHealthState::Faulted);
+    message.fault_code = static_cast<std::uint16_t>(fault);
+    message.fault_reason = driverFaultReason(fault);
+    message.writes_enabled =
+        (write_state_.load(std::memory_order_acquire) & kWriteEnabledBit) != 0;
+    message.source_sequence =
+        rtde_source_sequence_.load(std::memory_order_acquire);
+    message.callback_count = stats.callback_count;
+    message.valid_sample_count = stats.valid_sample_count;
+    message.source_age_sec = seconds(stats.valid_sample_age);
+    if (stats.valid_sample_age != RtdeDeliveryStats::kUnavailableAge) {
+        const auto age_ns = stats.valid_sample_age.count();
+        std::int64_t previous = rtde_max_source_age_ns_.load(
+            std::memory_order_relaxed);
+        while (age_ns > previous &&
+               !rtde_max_source_age_ns_.compare_exchange_weak(
+                   previous, age_ns, std::memory_order_relaxed)) {
+        }
+    }
+    message.max_source_age_sec = static_cast<double>(
+        rtde_max_source_age_ns_.load(std::memory_order_relaxed)) /
+                                 1.0e9;
+    message.callback_age_sec = seconds(stats.callback_age);
+    message.requested_rate_hz = static_cast<std::uint32_t>(rtde_state_rate_);
+    message.observed_rate_hz = stats.observed_rate_hz;
+    message.interval_mean_ms = milliseconds(stats.interval_mean);
+    message.interval_p95_ms = milliseconds(stats.interval_p95);
+    message.interval_p99_ms = milliseconds(stats.interval_p99);
+    message.interval_max_ms = milliseconds(stats.lifetime_max_interval);
+    message.intervals_over_10ms = stats.intervals_over_10ms;
+    message.intervals_over_20ms = stats.intervals_over_20ms;
+    message.intervals_over_50ms = stats.intervals_over_50ms;
+    message.intervals_over_100ms = stats.intervals_over_100ms;
+    message.malformed_position_count = stats.malformed_position_count;
+    message.malformed_velocity_count = stats.malformed_velocity_count;
+    message.parser_exception_count = stats.parser_exception_count;
+    message.percentile_window_count = static_cast<std::uint32_t>(
+        stats.recent_interval_count);
+    driver_health_pub_->publish(message);
+}
+
+bool AuboHardwareInterface::startHealthWorker()
+{
+    if (health_worker_.joinable()) {
+        return true;
+    }
+    health_publish_requested_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(health_mtx_);
+        health_worker_stop_ = false;
+    }
+    try {
+        health_worker_ = std::thread([this]() {
+            try {
+                for (;;) {
+                    {
+                        std::unique_lock<std::mutex> lock(health_mtx_);
+                        health_cv_.wait_for(
+                            lock, std::chrono::milliseconds(100), [this]() {
+                                return health_worker_stop_ ||
+                                       health_publish_requested_.load(
+                                           std::memory_order_acquire);
+                            });
+                        if (health_worker_stop_) {
+                            break;
+                        }
+                        health_publish_requested_.store(
+                            false, std::memory_order_release);
+                    }
+                    publishDriverHealth();
+                }
+            } catch (const std::exception &exception) {
+                failHealthWorker(exception.what());
+            } catch (...) {
+                failHealthWorker("unknown exception");
+            }
+        });
+    } catch (const std::exception &exception) {
+        RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                     "Could not start driver health worker: %s",
+                     exception.what());
+        return false;
+    }
+    return true;
+}
+
+void AuboHardwareInterface::stopHealthWorker()
+{
+    {
+        std::lock_guard<std::mutex> lock(health_mtx_);
+        health_worker_stop_ = true;
+    }
+    health_cv_.notify_all();
+    if (health_worker_.joinable()) {
+        health_worker_.join();
+    }
+}
+
+void AuboHardwareInterface::requestHealthPublish()
+{
+    health_publish_requested_.store(true, std::memory_order_release);
+    health_cv_.notify_all();
+}
+
+void AuboHardwareInterface::failHealthWorker(const char *reason)
+{
+    latchDriverFault(DriverFault::DiagnosticsHandoff);
+    RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
+                 "Driver health publisher failed: %s; writes disabled",
+                 reason);
+}
+
 bool AuboHardwareInterface::startDiagWorker()
 {
     if (diag_worker_.joinable()) {
@@ -1141,6 +1569,7 @@ bool AuboHardwareInterface::startDiagWorker()
             try {
                 diagWorkerLoop();
             } catch (const std::exception &e) {
+                latchDriverFault(DriverFault::DiagnosticsHandoff);
                 telemetry_error_.store(true, std::memory_order_relaxed);
                 if (telemetry_csv_.is_open()) {
                     telemetry_csv_.close();
@@ -1148,6 +1577,7 @@ bool AuboHardwareInterface::startDiagWorker()
                 RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
                              "Diagnostics worker failed: %s", e.what());
             } catch (...) {
+                latchDriverFault(DriverFault::DiagnosticsHandoff);
                 telemetry_error_.store(true, std::memory_order_relaxed);
                 if (telemetry_csv_.is_open()) {
                     telemetry_csv_.close();
@@ -1195,6 +1625,7 @@ void AuboHardwareInterface::diagWorkerLoop()
     std::size_t reported_report_drops = 0;
     std::uint64_t last_written_seq = 0;
     std::uint64_t rows_written = 0;
+    std::size_t health_tick = 0;
 
     auto logger = [&]() {
         return diag_node_ ? diag_node_->get_logger()
@@ -1301,6 +1732,76 @@ void AuboHardwareInterface::diagWorkerLoop()
 
         drain_reports();
         drain_samples();
+        if (++health_tick % 10 == 0 && diag_node_) {
+            RtdeDeliveryStats::Snapshot stats;
+            {
+                std::lock_guard<std::mutex> lock(rtde_stats_mtx_);
+                stats = rtde_delivery_stats_.rawSnapshot();
+            }
+            stats = RtdeDeliveryStats::finalizeSnapshot(std::move(stats));
+            const auto ms = [](RtdeDeliveryStats::Duration duration) {
+                return std::chrono::duration<double, std::milli>(duration)
+                    .count();
+            };
+            RCLCPP_INFO(
+                diag_node_->get_logger(),
+                "rtde_stats requested_hz=%d observed_hz=%.1f callbacks=%llu "
+                "valid=%llu interval_ms=mean:%.3f,p95:%.3f,p99:%.3f,max:%.3f "
+                "over_10=%llu over_20=%llu over_50=%llu over_100=%llu "
+                "malformed_q=%llu malformed_qd=%llu exceptions=%llu",
+                rtde_state_rate_, stats.observed_rate_hz,
+                static_cast<unsigned long long>(stats.callback_count),
+                static_cast<unsigned long long>(stats.valid_sample_count),
+                ms(stats.interval_mean), ms(stats.interval_p95),
+                ms(stats.interval_p99), ms(stats.lifetime_max_interval),
+                static_cast<unsigned long long>(stats.intervals_over_10ms),
+                static_cast<unsigned long long>(stats.intervals_over_20ms),
+                static_cast<unsigned long long>(stats.intervals_over_50ms),
+                static_cast<unsigned long long>(stats.intervals_over_100ms),
+                static_cast<unsigned long long>(
+                    stats.malformed_position_count),
+                static_cast<unsigned long long>(
+                    stats.malformed_velocity_count),
+                static_cast<unsigned long long>(stats.parser_exception_count));
+        }
+        if (rtde_fault_snapshot_pending_.exchange(
+                false, std::memory_order_acq_rel) &&
+            diag_node_) {
+            RtdeDeliveryStats::Snapshot fault_stats;
+            {
+                std::lock_guard<std::mutex> lock(rtde_stats_mtx_);
+                fault_stats = rtde_fault_snapshot_;
+            }
+            fault_stats =
+                RtdeDeliveryStats::finalizeSnapshot(std::move(fault_stats));
+            std::ostringstream history;
+            const std::size_t first = fault_stats.recent_interval_count > 16
+                                          ? fault_stats.recent_interval_count - 16
+                                          : 0;
+            for (std::size_t i = first;
+                 i < fault_stats.recent_interval_count; ++i) {
+                if (i != first) {
+                    history << ',';
+                }
+                history << std::chrono::duration<double, std::milli>(
+                               fault_stats.recent_intervals[i])
+                               .count();
+            }
+            const auto age_text = [](RtdeDeliveryStats::Duration age) {
+                if (age == RtdeDeliveryStats::kUnavailableAge) {
+                    return std::string("unavailable");
+                }
+                std::ostringstream text;
+                text << std::chrono::duration<double, std::milli>(age).count();
+                return text.str();
+            };
+            RCLCPP_ERROR(diag_node_->get_logger(),
+                         "rtde_fault source_age_ms=%s callback_age_ms=%s "
+                         "preceding_interval_ms=[%s]",
+                         age_text(fault_stats.valid_sample_age).c_str(),
+                         age_text(fault_stats.callback_age).c_str(),
+                         history.str().c_str());
+        }
 
         if (telemetry_enabled_ &&
             telemetry_error_.load(std::memory_order_relaxed)) {
@@ -1412,7 +1913,7 @@ bool AuboHardwareInterface::configSubscribe(RtdeClientPtr cli)
         false,
         { "R1_actual_q", "R1_actual_qd", "R1_robot_mode", "R1_safety_mode",
           "runtime_state", "line_number", "R1_actual_TCP_pose" },
-        500, 1);
+        rtde_state_rate_, 1);
     if (topic1 < 0 || topic1 >99) {
         RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
                      "RTD topic setup returned invalid channel %d",
@@ -1420,16 +1921,95 @@ bool AuboHardwareInterface::configSubscribe(RtdeClientPtr cli)
         return false;
     }
     // 接口调用: 订阅
-    const int subscribe_rc = cli->subscribe(topic1, [this](InputParser &parser) {
-        std::unique_lock<std::mutex> lck(rtde_mtx_);
-        actual_q_ = parser.popVectorDouble();
-        joint_velocity_ = parser.popVectorDouble();
-        robot_mode_ = parser.popRobotModeType();
-        safety_mode_ = parser.popSafetyModeType();
-        runtime_state_ = parser.popRuntimeState();
-        line_ = parser.popInt32();
-        actual_TCP_pose_ = parser.popVectorDouble();
-        rtde_state_watchdog_.markSample();
+    const auto callback_context = rtde_callback_context_;
+    const int subscribe_rc = cli->subscribe(
+        topic1, [this, callback_context](InputParser &parser) {
+        {
+            std::lock_guard<std::mutex> lock(callback_context->mutex);
+            if (!callback_context->enabled ||
+                callback_context->hardware != this) {
+                return;
+            }
+            ++callback_context->in_flight;
+        }
+        InFlightCallbackGuard callback_guard(callback_context);
+        const auto arrival = RtdeDeliveryStats::Clock::now();
+        if (driver_fault_.load(std::memory_order_acquire) != DriverFault::None) {
+            return;
+        }
+        try {
+            auto actual_q = parser.popVectorDouble();
+            auto joint_velocity = parser.popVectorDouble();
+            const auto robot_mode = parser.popRobotModeType();
+            const auto safety_mode = parser.popSafetyModeType();
+            const auto runtime_state = parser.popRuntimeState();
+            const int line = parser.popInt32();
+            auto actual_tcp_pose = parser.popVectorDouble();
+
+            const auto validation =
+                validateRtdeJointState(actual_q, joint_velocity);
+            if (!validation.valid()) {
+                {
+                    std::lock_guard<std::mutex> lock(rtde_stats_mtx_);
+                    rtde_delivery_stats_.recordCallback(arrival);
+                    rtde_delivery_stats_.recordMalformed(
+                        !validation.position_valid,
+                        !validation.velocity_valid);
+                }
+                latchDriverFault(
+                    !validation.position_valid
+                        ? DriverFault::RtdeMalformedPosition
+                        : DriverFault::RtdeMalformedVelocity);
+                return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(rtde_mtx_);
+                if (driver_fault_.load(std::memory_order_acquire) !=
+                    DriverFault::None) {
+                    return;
+                }
+                actual_q_ = std::move(actual_q);
+                joint_velocity_ = std::move(joint_velocity);
+                robot_mode_ = robot_mode;
+                safety_mode_ = safety_mode;
+                runtime_state_ = runtime_state;
+                line_ = line;
+                actual_TCP_pose_ = std::move(actual_tcp_pose);
+                rtde_valid_sample_time_ns_.store(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    arrival.time_since_epoch())
+                        .count(),
+                    std::memory_order_release);
+                rtde_state_watchdog_.markSample(arrival);
+                rtde_source_sequence_.fetch_add(1, std::memory_order_release);
+                std::lock_guard<std::mutex> stats_lock(rtde_stats_mtx_);
+                rtde_delivery_stats_.recordCallback(arrival);
+                rtde_delivery_stats_.recordValidSample(arrival);
+            }
+        } catch (const std::exception &exception) {
+            {
+                std::lock_guard<std::mutex> lock(rtde_stats_mtx_);
+                rtde_delivery_stats_.recordCallback(arrival);
+                rtde_delivery_stats_.recordException();
+            }
+            RCLCPP_ERROR(diag_node_ ? diag_node_->get_logger()
+                                    : rclcpp::get_logger(
+                                          "AuboHardwareInterface"),
+                         "RTDE state parser exception: %s", exception.what());
+            latchDriverFault(DriverFault::RtdeParserException);
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(rtde_stats_mtx_);
+                rtde_delivery_stats_.recordCallback(arrival);
+                rtde_delivery_stats_.recordException();
+            }
+            RCLCPP_ERROR(diag_node_ ? diag_node_->get_logger()
+                                    : rclcpp::get_logger(
+                                          "AuboHardwareInterface"),
+                         "RTDE state parser threw an unknown exception");
+            latchDriverFault(DriverFault::RtdeParserException);
+        }
     });
     if (subscribe_rc != 0) {
         RCLCPP_ERROR(rclcpp::get_logger("AuboHardwareInterface"),
@@ -1437,6 +2017,7 @@ bool AuboHardwareInterface::configSubscribe(RtdeClientPtr cli)
                      subscribe_rc);
         return false;
     }
+    rtde_state_topic_ = topic1;
     return true;
 }
 } // namespace aubo_driver

@@ -14,6 +14,7 @@ set(msg_files
   msg/MasterboardDataMsg.msg
   msg/RobotModeDataMsg.msg
   msg/ToolDataMsg.msg
+  msg/DriverHealth.msg
 )
 
 set(srv_files
@@ -38,4 +39,3 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 ament_export_dependencies(rosidl_default_runtime)
 
 ament_package()
-

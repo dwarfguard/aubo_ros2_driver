@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <shared_mutex>
 #include <atomic>
 #include <cstdint>
 #include <fstream>
@@ -35,9 +36,12 @@
 
 // ServoJ timing diagnostics (Phase 2A instrumentation)
 #include "servo_timing_stats.h"
+#include "rtde_delivery_stats.h"
+#include "rtde_state_validation.h"
 #include "rtde_state_watchdog.h"
 
 #include <aubo_dashboard_msgs/msg/robot_mode.h>
+#include <aubo_msgs/msg/driver_health.hpp>
 
 #include <aubo/robot/robot_state.h>
 #include "aubo_sdk/rtde.h"
@@ -51,6 +55,17 @@ using RtdeRecipeMap =
     std::unordered_map<int, arcs::common_interface::RtdeRecipe>;
 
 namespace aubo_driver {
+class AuboHardwareInterface;
+
+struct RtdeCallbackContext
+{
+    std::mutex mutex;
+    std::condition_variable cv;
+    AuboHardwareInterface *hardware{ nullptr };
+    std::size_t in_flight{ 0 };
+    bool enabled{ false };
+};
+
 class AuboHardwareInterface : public hardware_interface::SystemInterface
 {
 public:
@@ -96,8 +111,39 @@ public:
     bool configSubscribe(RtdeClientPtr cli);
 
 private:
+    enum class DriverHealthState : std::uint8_t
+    {
+        Starting = aubo_msgs::msg::DriverHealth::STARTING,
+        Ready = aubo_msgs::msg::DriverHealth::READY,
+        Faulted = aubo_msgs::msg::DriverHealth::FAULTED,
+        Inactive = aubo_msgs::msg::DriverHealth::INACTIVE
+    };
+
+    enum class DriverFault : std::uint16_t
+    {
+        None = aubo_msgs::msg::DriverHealth::FAULT_NONE,
+        RtdeStale = aubo_msgs::msg::DriverHealth::FAULT_RTDE_STALE,
+        RtdeMalformedPosition =
+            aubo_msgs::msg::DriverHealth::FAULT_RTDE_MALFORMED_POSITION,
+        RtdeMalformedVelocity =
+            aubo_msgs::msg::DriverHealth::FAULT_RTDE_MALFORMED_VELOCITY,
+        RtdeParserException =
+            aubo_msgs::msg::DriverHealth::FAULT_RTDE_PARSER_EXCEPTION,
+        ServojTiming = aubo_msgs::msg::DriverHealth::FAULT_SERVOJ_TIMING,
+        ServojQueueFull = aubo_msgs::msg::DriverHealth::FAULT_SERVOJ_QUEUE_FULL,
+        DiagnosticsHandoff =
+            aubo_msgs::msg::DriverHealth::FAULT_DIAGNOSTICS_HANDOFF,
+        RobotMode = aubo_msgs::msg::DriverHealth::FAULT_ROBOT_MODE,
+        ServojException = aubo_msgs::msg::DriverHealth::FAULT_SERVOJ_EXCEPTION,
+        ServojReturnCode =
+            aubo_msgs::msg::DriverHealth::FAULT_SERVOJ_RETURN_CODE,
+        Startup = aubo_msgs::msg::DriverHealth::FAULT_STARTUP
+    };
+
     std::shared_ptr<RpcClient> rpc_client_{ nullptr };
     std::shared_ptr<RtdeClient> rtde_client_{ nullptr };
+    int rtde_state_topic_{ -1 };
+    std::shared_ptr<RtdeCallbackContext> rtde_callback_context_;
     MotionControlPtr motion_control_{ nullptr };
     std::vector<std::string> joint_names_;
     std::mutex rtde_mtx_;
@@ -112,6 +158,7 @@ private:
     static constexpr std::uint64_t kWriteEnabledBit = std::uint64_t{ 1 } << 63;
     static constexpr std::uint64_t kWriteCountMask = ~kWriteEnabledBit;
     std::atomic<std::uint64_t> write_state_{ 0 };
+    std::shared_mutex motion_gate_mutex_;
     std::vector<double> servoj_trajectory_{ std::vector<double>(6, 0.0) };
     bool initialized_;
 
@@ -135,13 +182,26 @@ private:
     std::vector<double> target_q_{ std::vector<double>(6, 0) };
     std::vector<double> target_qd_{ std::vector<double>(6, 0) };
 
-    // RTDE publishes at 500 Hz. This source-age budget is configured through
+    // RTDE source delivery health. The requested rate and source-age budget are
+    // configured through
     // the hardware description and prevents ros2_control's cached read loop
     // from presenting repeated old values as live joint feedback.
+    int rtde_state_rate_{ 200 };
     double rtde_state_max_age_{ 0.05 };
     RtdeStateWatchdog rtde_state_watchdog_{ std::chrono::milliseconds(50) };
+    RtdeDeliveryStats rtde_delivery_stats_;
+    std::mutex rtde_stats_mtx_;
+    std::atomic<std::uint64_t> rtde_source_sequence_{ 0 };
+    std::atomic<std::uint64_t> activation_sequence_{ 0 };
+    std::atomic<std::int64_t> rtde_valid_sample_time_ns_{
+        std::numeric_limits<std::int64_t>::min() };
+    std::atomic<std::int64_t> rtde_max_source_age_ns_{ 0 };
     std::atomic<bool> rtde_state_monitoring_{ false };
-    std::atomic<bool> rtde_state_fault_latched_{ false };
+    std::atomic<DriverHealthState> driver_health_state_{
+        DriverHealthState::Inactive };
+    std::atomic<DriverFault> driver_fault_{ DriverFault::None };
+    RtdeDeliveryStats::Snapshot rtde_fault_snapshot_;
+    std::atomic<bool> rtde_fault_snapshot_pending_{ false };
 
     std::vector<double> actual_current_{ std::vector<double>(6, 0.1) };
     std::vector<double> actual_current_e{ std::vector<double>(6, 0) };
@@ -154,6 +214,8 @@ private:
     RobotModeType robot_mode_ = RobotModeType::NoController;
     SafetyModeType safety_mode_ = SafetyModeType::Normal;
     RuntimeState runtime_state_ = RuntimeState::Stopped;
+    RobotModeType robot_mode_copy_ = RobotModeType::NoController;
+    SafetyModeType safety_mode_copy_ = SafetyModeType::Normal;
 
     // --- ServoJ timing (Phase 2A) --------------------------------------------
     // ServoJ interpolation time `t`, parsed from the `servoj_time` hardware
@@ -198,6 +260,14 @@ private:
     // spun; log calls publish synchronously).  steady_clock_ backs the
     // throttled log macros.
     rclcpp::Node::SharedPtr diag_node_;
+    rclcpp::Publisher<aubo_msgs::msg::DriverHealth>::SharedPtr
+        driver_health_pub_;
+    std::atomic<std::uint64_t> driver_health_status_sequence_{ 0 };
+    std::thread health_worker_;
+    std::mutex health_mtx_;
+    std::condition_variable health_cv_;
+    bool health_worker_stop_{ false };
+    std::atomic<bool> health_publish_requested_{ false };
     rclcpp::Clock steady_clock_{ RCL_STEADY_TIME };
 
     // Off-RT diagnostics worker.  RawReport storage is preallocated before the
@@ -258,6 +328,13 @@ private:
     void setWritesEnabled(bool enabled);
     bool tryEnterWrite();
     bool waitForWritesToFinish();
+    void latchDriverFault(DriverFault fault);
+    void publishDriverHealth();
+    static const char *driverFaultReason(DriverFault fault);
+    bool startHealthWorker();
+    void stopHealthWorker();
+    void requestHealthPublish();
+    void failHealthWorker(const char *reason);
 
     bool startDiagWorker();
     bool stopDiagWorker();

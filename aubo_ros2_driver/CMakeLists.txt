@@ -147,6 +147,7 @@ ament_python_install_package(${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_pytest REQUIRED)
   # ServoTimingStats is header-only and free of ROS/SDK deps.  The telemetry
   # handoff test also uses the header-only boost::lockfree::spsc_queue, so the
   # test still links nothing but gtest — it only needs Boost's include path.
@@ -156,6 +157,11 @@ if(BUILD_TESTING)
     ${Boost_INCLUDE_DIRS})
   ament_add_gtest(test_rtde_state_watchdog test/test_rtde_state_watchdog.cpp)
   target_include_directories(test_rtde_state_watchdog PRIVATE include)
+  ament_add_gtest(test_rtde_delivery_stats test/test_rtde_delivery_stats.cpp)
+  target_include_directories(test_rtde_delivery_stats PRIVATE include)
+  ament_add_gtest(test_rtde_state_validation test/test_rtde_state_validation.cpp)
+  target_include_directories(test_rtde_state_validation PRIVATE include)
+  ament_add_pytest_test(test_rtde_launch test/test_rtde_launch.py)
 endif()
 
 ament_package()

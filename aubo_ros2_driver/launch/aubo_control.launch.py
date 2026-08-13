@@ -95,6 +95,14 @@ def generate_launch_description():
     )
     declared_arguments.append(
         DeclareLaunchArgument(
+            "rtde_state_rate",
+            default_value="200",
+            description="Requested source RTDE joint-state rate in Hz. Defaults "
+            "to the robot's observed 200 Hz delivery rate.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
             "rtde_state_max_age",
             default_value="0.05",
             description="Maximum age in seconds of the latest source RTDE "
@@ -126,6 +134,7 @@ def generate_launch_description():
     robot_ip = LaunchConfiguration("robot_ip")
     aubo_type = LaunchConfiguration("aubo_type")
     servoj_time = LaunchConfiguration("servoj_time")
+    rtde_state_rate = LaunchConfiguration("rtde_state_rate")
     rtde_state_max_age = LaunchConfiguration("rtde_state_max_age")
     initial_joint_controller = LaunchConfiguration("initial_joint_controller")
     launch_rviz = LaunchConfiguration("launch_rviz")
@@ -152,6 +161,9 @@ def generate_launch_description():
             " ",
             "servoj_time:=",
             servoj_time,
+            " ",
+            "rtde_state_rate:=",
+            rtde_state_rate,
             " ",
             "rtde_state_max_age:=",
             rtde_state_max_age,
