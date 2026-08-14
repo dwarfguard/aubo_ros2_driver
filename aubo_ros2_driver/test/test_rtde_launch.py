@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import xml.etree.ElementTree as ET
+import yaml
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -38,3 +39,25 @@ def test_launch_declares_and_forwards_rtde_rate():
 
     assert '"rtde_state_rate"' in launch_source
     assert '"rtde_state_rate:="' in launch_source
+
+
+def test_hardware_controller_profiles_have_finite_goal_constraints():
+    expected_joints = {
+        "shoulder_joint",
+        "upperArm_joint",
+        "foreArm_joint",
+        "wrist1_joint",
+        "wrist2_joint",
+        "wrist3_joint",
+    }
+    for name in ("aubo_controllers_125hz.yaml", "aubo_controllers.yaml"):
+        data = yaml.safe_load((PACKAGE_ROOT / "config" / name).read_text())
+        constraints = data["joint_trajectory_controller"]["ros__parameters"][
+            "constraints"
+        ]
+        assert constraints["stopped_velocity_tolerance"] > 0.0, name
+        assert constraints["goal_time"] > 0.0, name
+        assert expected_joints.issubset(constraints), name
+        for joint in expected_joints:
+            assert constraints[joint]["trajectory"] > 0.0, (name, joint)
+            assert constraints[joint]["goal"] > 0.0, (name, joint)

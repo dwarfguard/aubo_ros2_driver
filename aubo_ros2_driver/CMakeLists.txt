@@ -53,6 +53,78 @@ find_package(tf2_geometry_msgs REQUIRED)
 find_package(aubo_dashboard_msgs REQUIRED)
 find_package(aubo_msgs REQUIRED)
 
+# Qualification consumers use this ament-index resource to prove that the
+# installed driver came from an exact, clean source revision. Uncommitted
+# tracked changes deliberately make the identity unavailable rather than being
+# attributed to HEAD.
+set(ROBROSS_BUILD_IDENTITY_AVAILABLE false)
+set(ROBROSS_BUILD_IDENTITY_COMMIT "")
+set(ROBROSS_BUILD_IDENTITY_REPOSITORY "")
+set(ROBROSS_BUILD_IDENTITY_REASON "Git source identity is unavailable")
+find_package(Git QUIET)
+if(Git_FOUND)
+  set(git_status_directory "${CMAKE_CURRENT_SOURCE_DIR}")
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" rev-parse --show-toplevel
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    RESULT_VARIABLE git_root_result
+    OUTPUT_VARIABLE git_root
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(git_root_result EQUAL 0)
+    set(git_status_directory "${git_root}")
+  endif()
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    RESULT_VARIABLE git_commit_result
+    OUTPUT_VARIABLE git_commit
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" config --get remote.origin.url
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    RESULT_VARIABLE git_remote_result
+    OUTPUT_VARIABLE git_remote
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" status --porcelain=v1 --untracked-files=all
+      -- . ":(exclude).serena/**" ":(exclude)**/__pycache__/**"
+      ":(exclude)**/*.pyc"
+    WORKING_DIRECTORY "${git_status_directory}"
+    RESULT_VARIABLE git_status_result
+    OUTPUT_VARIABLE git_status
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(git_root_result EQUAL 0 AND git_commit_result EQUAL 0 AND
+      git_remote_result EQUAL 0 AND
+      git_status_result EQUAL 0)
+    set(ROBROSS_BUILD_IDENTITY_COMMIT "${git_commit}")
+    set(ROBROSS_BUILD_IDENTITY_REPOSITORY "${git_remote}")
+    if(git_status STREQUAL "")
+      set(ROBROSS_BUILD_IDENTITY_AVAILABLE true)
+      set(ROBROSS_BUILD_IDENTITY_REASON "")
+    else()
+      set(ROBROSS_BUILD_IDENTITY_REASON
+        "tracked source changes are not represented by the commit")
+    endif()
+  endif()
+endif()
+foreach(identity_value
+    ROBROSS_BUILD_IDENTITY_COMMIT
+    ROBROSS_BUILD_IDENTITY_REPOSITORY
+    ROBROSS_BUILD_IDENTITY_REASON)
+  string(REPLACE "\\" "\\\\" ${identity_value} "${${identity_value}}")
+  string(REPLACE "\"" "\\\"" ${identity_value} "${${identity_value}}")
+endforeach()
+configure_file(
+  cmake/robross_build_identity.json.in
+  robross_build_identity.json
+  @ONLY)
+ament_index_register_resource(robross_build_identity
+  CONTENT_FILE "${CMAKE_CURRENT_BINARY_DIR}/robross_build_identity.json")
+
 find_package(Boost REQUIRED)
 find_package(Threads REQUIRED)
 set(THIS_PACKAGE_INCLUDE_DEPENDS

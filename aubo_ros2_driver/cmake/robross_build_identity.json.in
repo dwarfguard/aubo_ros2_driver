@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "package": "aubo_ros2_driver",
+  "available": @ROBROSS_BUILD_IDENTITY_AVAILABLE@,
+  "source_clean": @ROBROSS_BUILD_IDENTITY_AVAILABLE@,
+  "repository": "@ROBROSS_BUILD_IDENTITY_REPOSITORY@",
+  "commit": "@ROBROSS_BUILD_IDENTITY_COMMIT@",
+  "reason": "@ROBROSS_BUILD_IDENTITY_REASON@"
+}
